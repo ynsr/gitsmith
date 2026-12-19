@@ -34,7 +34,7 @@ from .rollback import (
     execute_rollback,
     get_rollback_status,
     list_rollback_refs,
-    plan_rollback,
+    plan_rollback_full,
 )
 from .worktree import cleanup_task, finish_task, start_task
 
@@ -63,6 +63,12 @@ class RefKind(StrEnum):
 class ProviderOpt(StrEnum):
     github = "github"
     gitlab = "gitlab"
+
+
+class CiModeOpt(StrEnum):
+    auto = "auto"
+    always = "always"
+    never = "never"
 
 
 app = typer.Typer(
@@ -157,12 +163,14 @@ def _pick_rollback_ref_tty(repo: str | None, provider: str | None) -> str:
     choices: list[tuple[str, str]] = []
     for item in tags:
         subj = f" — {item['subject']}" if item.get("subject") else ""
-        dt = f" ({item['date'][:10]})" if item.get("date") else ""
-        choices.append((f"[tag]    {item['ref']}  {item['sha']}{dt}{subj}", item["ref"]))
+        dt = f" ({str(item['date'])[:10]})" if item.get("date") else ""
+        skip = " [skip ci]" if item.get("skip_ci") else ""
+        choices.append((f"[tag]    {item['ref']}  {item['sha']}{dt}{skip}{subj}", str(item["ref"])))
     for item in commits:
         subj = f" — {item['subject']}" if item.get("subject") else ""
-        dt = f" ({item['date'][:10]})" if item.get("date") else ""
-        choices.append((f"[commit] {item['sha']}{dt}{subj}", item["sha"]))
+        dt = f" ({str(item['date'])[:10]})" if item.get("date") else ""
+        skip = " [skip ci]" if item.get("skip_ci") else ""
+        choices.append((f"[commit] {item['sha']}{dt}{skip}{subj}", str(item["sha"])))
 
     if not choices:
         raise CliError(
@@ -341,6 +349,21 @@ def rollback_apply(
         bool,
         typer.Option("--no-fetch", help="Local repos only: skip `git fetch` before resolving ref."),
     ] = False,
+    ci: Annotated[
+        CiModeOpt,
+        typer.Option(
+            "--ci",
+            help="Explicit CI trigger after push: auto (skip-CI or same-SHA), always, or never.",
+        ),
+    ] = CiModeOpt.auto,
+    workflow: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--workflow",
+            "-w",
+            help="GitHub only (repeatable): workflow file name or ID to dispatch when triggering CI.",
+        ),
+    ] = None,
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="Print the exact rollback plan and git/API commands without mutating."),
@@ -372,7 +395,7 @@ def rollback_apply(
                 2,
             )
 
-    target, resolved, state, actions = plan_rollback(
+    plan = plan_rollback_full(
         target_ref,
         repo=repo,
         branch=branch,
@@ -382,7 +405,10 @@ def rollback_apply(
         checkout=checkout,
         fetch=not no_fetch,
         dry_run=dry_run,
+        ci_mode=ci.value,  # type: ignore[arg-type]
+        workflows=workflow,
     )
+    target, resolved, state, actions, ci_plan = plan.target, plan.resolved, plan.state, plan.actions, plan.ci_plan
 
     if not dry_run and not yes:
         if not _is_interactive():
@@ -393,6 +419,12 @@ def rollback_apply(
                 2,
             )
         prev = f"{state.remote_sha[:12]} ({state.commit_subject})" if state.remote_sha else "(new branch)"
+        ci_line = ""
+        if ci_plan.should_trigger:
+            ci_line = f"  CI:       trigger ({ci_plan.reason})"
+            if ci_plan.error:
+                ci_line += f" — warning: {ci_plan.error}"
+            ci_line += "\n"
         summary = (
             f"\nRollback plan:\n"
             f"  Repo:     {target.display} [{target.provider}]\n"
@@ -400,6 +432,7 @@ def rollback_apply(
             f"  Current:  {prev}\n"
             f"  Target:   {resolved.ref} -> {resolved.short_sha}  {resolved.subject}\n"
             f"  Date:     {resolved.date or 'unknown'}\n"
+            f"{ci_line}"
             f"  Actions:  {' && '.join(actions)}\n"
             f"Proceed with pushing '{branch}'?"
         )
@@ -416,6 +449,9 @@ def rollback_apply(
         force=force,
         checkout=checkout,
         dry_run=dry_run,
+        ci_mode=ci.value,  # type: ignore[arg-type]
+        workflows=workflow,
+        ci_plan=ci_plan,
     )
 
     lines = [
@@ -429,11 +465,28 @@ def rollback_apply(
         lines.append(f"Prev:   {state.remote_sha[:12]}")
     if result.get("branch_url"):
         lines.append(f"URL:    {result['branch_url']}")
+    if result.get("ci_skip_reason"):
+        ci_info = result.get("ci")
+        if dry_run:
+            lines.append(f"CI:     will trigger ({result['ci_skip_reason']})")
+        elif isinstance(ci_info, dict) and ci_info.get("triggered"):
+            if ci_info.get("web_url"):
+                lines.append(f"CI:     triggered ({result['ci_skip_reason']}) -> {ci_info['web_url']}")
+            elif ci_info.get("dispatched"):
+                lines.append(f"CI:     dispatched {', '.join(ci_info['dispatched'])} ({result['ci_skip_reason']})")
+            else:
+                lines.append(f"CI:     triggered ({result['ci_skip_reason']})")
+    if result.get("ci_error") and dry_run:
+        lines.append(f"CI err: {result['ci_error']}")
     if dry_run:
         for act in actions:
             lines.append(f"Plan:   {act}")
 
     _emit_record(result, fmt, summary_lines=lines)
+    if result.get("status") == "partial":
+        err_msg = str(result.get("ci_error") or "CI trigger failed after pushing branch")
+        hint_msg = str(result.get("ci_hint") or "")
+        fail(err_msg, "partial", hint_msg, 4)
 
 
 @rollback_app.command("status")
@@ -886,15 +939,17 @@ register_help_catalog(
             required="[ref] (required in non-TTY; interactive picker on TTY)",
             key_flags=(
                 "--repo/-r, --branch/-b, --remote, --provider, --force/-f, --checkout, "
-                "--dry-run, --yes/-y, --output/-o"
+                "--ci, --workflow/-w, --dry-run, --yes/-y, --output/-o"
             ),
             constraints=(
                 "Refuses overwriting existing remote branch without --force; GitLab protected branches "
-                "are never unprotected; non-TTY requires --yes or --dry-run."
+                "are never unprotected; non-TTY requires --yes or --dry-run; exits 4 if push succeeds "
+                "but explicit CI trigger fails."
             ),
             output_shape=(
                 "Rollback summary or JSON/CSV/TSV record "
-                "{status, provider, repo, branch, target_sha, previous_sha, branch_url, actions}"
+                "{status, branch_pushed, provider, repo, branch, target_sha, previous_sha, branch_url, "
+                "actions, ci_mode, ci_skip_reason, ci_triggered, ci, ci_error, ci_hint}"
             ),
             env_vars="GITSMITH_OUTPUT",
             examples=(
@@ -920,7 +975,7 @@ register_help_catalog(
             summary="List recent tags or commits available as rollback targets.",
             safety=("read-only",),
             key_flags="--repo/-r, --kind tags|commits, --limit, --provider, --fields, --output/-o, --json",
-            output_shape="Rows {kind, ref, sha, date, subject} (commits also include author)",
+            output_shape="Rows {kind, ref, sha, date, skip_ci, subject} (commits also include author)",
             env_vars="GITSMITH_OUTPUT",
             examples=(
                 "gitsmith rollback refs --kind tags --limit 10",

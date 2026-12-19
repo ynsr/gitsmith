@@ -24,7 +24,7 @@ Point `hotfix/rollback` (or `--branch <name>`) at a previous tag or commit SHA a
 gitsmith rollback status
 gitsmith rollback status --repo https://github.com/org/app --json
 
-# List recent tags or commits to roll back to
+# List recent tags or commits to roll back to (includes boolean `skip_ci` column)
 gitsmith rollback refs --kind tags --limit 10
 gitsmith rollback refs --repo https://gitlab.com/group/app --kind commits
 
@@ -34,6 +34,10 @@ gitsmith rollback apply v1.4.2 --dry-run
 # Apply rollback interactively (TTY confirmation) or non-interactively (--yes)
 gitsmith rollback apply v1.4.2 --yes
 gitsmith rollback apply v1.4.2 --repo https://github.com/org/app --force --yes --json
+
+# Control explicit CI triggering (auto|always|never; default: auto) and GitHub workflows
+gitsmith rollback apply v1.4.2 --ci always --yes
+gitsmith rollback apply v1.4.2 --repo https://github.com/org/app -w deploy.yml -w smoke.yml --yes
 
 # Omit <ref> in a TTY to pick from recent tags/commits interactively
 gitsmith rollback apply --repo https://gitlab.com/group/app
@@ -64,6 +68,12 @@ gitsmith completions install --yes
 - On GitLab with `--force`, `gitsmith` deletes and recreates the branch via `glab api`; protected branches are refused with an actionable hint (never auto-unprotected).
 - For self-hosted domains not ending in `github.com`/`gitlab.com`, `gitsmith` checks configured `glab`/`gh` hosts automatically or accepts `--provider github|gitlab`.
 - Local `rollback apply` leaves your `HEAD` and working tree untouched by default; pass `--checkout` to switch to the rollback branch (refuses if working tree is dirty).
+- **CI triggering (`--ci auto|always|never`, default `auto`):** Under `auto`, `rollback apply` explicitly triggers CI after pushing when the full commit message contains a skip-CI directive (GitLab: `[skip ci]`, `[ci skip]`; GitHub: `[skip ci]`, `[ci skip]`, `[no ci]`, `[skip actions]`, `[actions skip]`, `skip-checks: true`) or when `--force` re-pushes the same SHA. Use `--ci always` to force a trigger (e.g. for path-filtered commits) or `--ci never` to skip it.
+  - **GitLab:** Calls `POST /pipeline` for the rollback branch (note: `CI_PIPELINE_SOURCE` is `"api"`, not `"push"`).
+  - **GitHub:** Dispatches workflows passed via repeatable `--workflow` / `-w` (file name or ID), or auto-discovers active workflows declaring `workflow_dispatch` at the target commit when omitted.
+  - **Local repos:** Resolves the GitHub/GitLab host from the remote URL to run the same trigger after `git push`.
+- **Partial failure (exit code `4`):** If the rollback branch is pushed successfully but triggering CI fails (or the remote host/workflows cannot be resolved), `gitsmith` exits with code `4`, emits the full record (`status: "partial"`, `branch_pushed: true`, `ci_error`, `ci_hint`) on stdout, and prints the error and retry hint to stderr.
+- **`skip_ci` in `rollback refs`:** Each row includes a boolean `skip_ci` indicator (and the interactive TTY picker marks flagged entries with `[skip ci]`). GitHub `--kind tags` always reports `false` because the GitHub tags API omits commit messages.
 
 ## Verify
 

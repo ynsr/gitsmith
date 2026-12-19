@@ -142,3 +142,27 @@ def test_json_output_signals_drive_envelope_on_tty_stderr(tmp_path: Path):
         os.close(slave)
     assert proc.returncode == 2
     assert "error[usage]:" in err and '"error"' not in err
+
+
+def test_rollback_apply_partial_ci_failure_subprocess_envelope(tmp_path: Path):
+    """Partial CI failure via main() emits JSON record on stdout, JSON error envelope on stderr, and exits 4."""
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+
+    local = tmp_path / "app"
+    subprocess.run(["git", "clone", "-q", str(bare), str(local)], check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=local, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=local, check=True)
+    subprocess.run(["git", "commit", "--allow-empty", "-q", "-m", "release v1.0.0\n\n[skip ci]"], cwd=local, check=True)
+    subprocess.run(["git", "tag", "v1.0.0"], cwd=local, check=True)
+    subprocess.run(["git", "push", "-q", "-u", "origin", "HEAD"], cwd=local, check=True)
+
+    proc = run("rollback", "apply", "v1.0.0", "--repo", str(local), "--no-fetch", "--yes", "--json", tmp_path=tmp_path)
+    assert proc.returncode == 4, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["status"] == "partial"
+    assert payload["branch_pushed"] is True
+    assert payload["ci_skip_reason"] == "[skip ci]"
+    err_env = json.loads(proc.stderr)
+    assert err_env["error"]["code"] == "partial"
+    assert err_env["error"]["message"] and err_env["error"]["hint"]

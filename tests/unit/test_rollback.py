@@ -335,7 +335,7 @@ def test_local_rollback_checked_out_in_head_and_other_worktree(tmp_path: Path):
 
     # UTC timestamp format on local refs
     tags = rollback.list_rollback_refs(str(local), kind="tags", limit=5)
-    assert tags and tags[0]["date"].endswith("Z")
+    assert tags and str(tags[0]["date"]).endswith("Z")
 
 
 def test_remote_404_classification_and_branch_encoding(monkeypatch):
@@ -407,3 +407,338 @@ def test_gitlab_force_delete_then_post_failure_recovers_with_exit_4(monkeypatch)
     assert "restored previous branch" in str(exc.value)
     assert "2222222222222222222222222222222222222222" in exc.value.hint
     assert len(post_attempts) == 2
+
+
+# ── CI skip detection & explicit trigger ─────────────────────────────────
+
+
+def test_detect_skip_ci_directives():
+    # GitLab
+    assert rollback.detect_skip_ci("chore: release [skip ci]", "gitlab") == "[skip ci]"
+    assert rollback.detect_skip_ci("title\n\nbody [CI SKIP]", "gitlab") == "[CI SKIP]"
+    assert rollback.detect_skip_ci("chore: [no ci]", "gitlab") is None
+    assert rollback.detect_skip_ci("title\n\nskip-checks: true", "gitlab") is None
+
+    # GitHub
+    for msg, expected in (
+        ("fix [skip ci]", "[skip ci]"),
+        ("fix [ci skip]", "[ci skip]"),
+        ("fix [NO CI]", "[NO CI]"),
+        ("fix [skip actions]", "[skip actions]"),
+        ("fix [actions skip]", "[actions skip]"),
+        ("fix\n\nskip-checks: true", "skip-checks: true"),
+        ("fix\n\nskip-checks:true", "skip-checks:true"),
+        ("fix\n\nSkip-Checks: True  ", "Skip-Checks: True"),
+    ):
+        assert rollback.detect_skip_ci(msg, "github") == expected
+
+    assert rollback.detect_skip_ci("normal release commit", "github") is None
+    assert rollback.detect_skip_ci("mention skip-checks: true in middle of line", "github") is None
+
+
+def test_local_full_message_and_same_sha_ci_trigger(tmp_path: Path, monkeypatch):
+    local, bare, sha1, _ = _make_repo_with_origin(tmp_path)
+    (local / "app.txt").write_text("v3\n", encoding="utf-8")
+    _git(local, "add", "app.txt")
+    _git(local, "commit", "-q", "-m", "release v3.0.0", "-m", "details\n\n[skip ci]")
+    sha3 = _git(local, "rev-parse", "HEAD")
+
+    # Full message fetched locally including body
+    plan = rollback.plan_rollback_full(sha3, repo=str(local), fetch=False)
+    assert "[skip ci]" in plan.resolved.message
+    assert plan.ci_plan.should_trigger is True
+    assert plan.ci_plan.reason == "[skip ci]"
+    # Bare local path remote cannot be resolved -> execute pushes branch and returns partial
+    res = rollback.execute_rollback(
+        plan.target, plan.resolved, plan.state, plan.actions, ci_plan=plan.ci_plan
+    )
+    assert res["status"] == "partial"
+    assert res["branch_pushed"] is True
+    assert _git(bare, "rev-parse", "refs/heads/hotfix/rollback") == sha3
+
+    # --ci never skips triggering and succeeds
+    plan_never = rollback.plan_rollback_full(sha3, repo=str(local), force=True, fetch=False, ci_mode="never")
+    assert plan_never.ci_plan.should_trigger is False
+    res_never = rollback.execute_rollback(
+        plan_never.target,
+        plan_never.resolved,
+        plan_never.state,
+        plan_never.actions,
+        force=True,
+        ci_plan=plan_never.ci_plan,
+    )
+    assert res_never["status"] == "pushed"
+
+    # Same-SHA forced rollback triggers CI under auto (even without [skip ci])
+    p1 = rollback.plan_rollback_full(sha1, repo=str(local), force=True, fetch=False)
+    rollback.execute_rollback(p1.target, p1.resolved, p1.state, p1.actions, force=True, ci_plan=p1.ci_plan)
+    p_same = rollback.plan_rollback_full(sha1, repo=str(local), force=True, fetch=False, ci_mode="auto")
+    assert p_same.ci_plan.should_trigger is True
+    assert p_same.ci_plan.reason == "same_sha"
+
+    # --ci always triggers even on normal commit
+    p_always = rollback.plan_rollback_full(sha1, repo=str(local), branch="hotfix/other", fetch=False, ci_mode="always")
+    assert p_always.ci_plan.should_trigger is True
+    assert p_always.ci_plan.reason == "always"
+
+    # Local repo with GitLab remote URL triggers glab api POST /pipeline
+    monkeypatch.setattr(rollback.GitRepo, "remote_url", lambda self, r="origin": "https://gitlab.com/team/app.git")
+    glab_calls: list[tuple[str, ...]] = []
+
+    def fake_glab(name: str, *args: str, **kwargs):
+        glab_calls.append(args)
+        return json.dumps({"id": 99, "status": "created", "web_url": "https://gitlab.com/team/app/-/pipelines/99"})
+
+    monkeypatch.setattr(rollback, "_run_cmd", fake_glab)
+    p_local_gl = rollback.plan_rollback_full(sha3, repo=str(local), force=True, fetch=False)
+    assert any("/pipeline" in a for a in p_local_gl.actions)
+    res_gl = rollback.execute_rollback(
+        p_local_gl.target,
+        p_local_gl.resolved,
+        p_local_gl.state,
+        p_local_gl.actions,
+        force=True,
+        ci_plan=p_local_gl.ci_plan,
+    )
+    assert res_gl["status"] == "pushed"
+    assert res_gl["ci_triggered"] is True
+    assert res_gl["ci"]["pipeline_id"] == 99  # type: ignore[index]
+    assert len(glab_calls) == 1
+
+
+def test_gitlab_ci_trigger_success_and_400_partial(monkeypatch):
+    def make_fake(pipeline_status: int):
+        def fake_glab(name: str, *args: str, **kwargs):
+            joined = " ".join(args)
+            if "/repository/commits/v1.0.0" in joined:
+                return json.dumps(
+                    {
+                        "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "title": "release v1.0.0",
+                        "message": "release v1.0.0\n\n[skip ci]",
+                        "author_name": "Dev",
+                        "committed_date": "2026-12-01T10:00:00Z",
+                    }
+                )
+            if "/repository/branches/hotfix%2Frollback" in joined:
+                raise CliError("glab failed: HTTP 404 Not Found", "error", "", 1)
+            if "/repository/branches" in joined and "POST" in args:
+                return json.dumps({"name": "hotfix/rollback"})
+            if "/pipeline" in joined and "POST" in args:
+                if pipeline_status == 400:
+                    raise CliError("glab failed: HTTP 400 Bad Request", "error", "", 1)
+                return json.dumps({"id": 42, "status": "pending", "web_url": "https://gitlab.com/g/a/-/pipelines/42"})
+            raise AssertionError(f"unexpected glab call: {args}")
+
+        return fake_glab
+
+    # --workflow rejected on GitLab
+    monkeypatch.setattr(rollback, "_run_cmd", make_fake(201))
+    with pytest.raises(CliError) as exc_wf:
+        rollback.plan_rollback_full("v1.0.0", repo="https://gitlab.com/g/a", workflows=["ci.yml"])
+    assert exc_wf.value.status == 2
+
+    # Success
+    plan = rollback.plan_rollback_full("v1.0.0", repo="https://gitlab.com/g/a")
+    assert plan.ci_plan.reason == "[skip ci]"
+    res = rollback.execute_rollback(plan.target, plan.resolved, plan.state, plan.actions, ci_plan=plan.ci_plan)
+    assert res["status"] == "pushed"
+    assert res["ci_triggered"] is True
+    assert res["ci"]["web_url"] == "https://gitlab.com/g/a/-/pipelines/42"  # type: ignore[index]
+
+    # HTTP 400 partial failure
+    monkeypatch.setattr(rollback, "_run_cmd", make_fake(400))
+    res400 = rollback.execute_rollback(plan.target, plan.resolved, plan.state, plan.actions, ci_plan=plan.ci_plan)
+    assert res400["status"] == "partial"
+    assert res400["branch_pushed"] is True
+    assert "CI_PIPELINE_SOURCE" in str(res400["ci_hint"])
+
+
+def test_github_workflow_dispatch_autodiscovery_and_422(monkeypatch):
+    import base64
+
+    def b64(text: str) -> str:
+        return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+    dispatched: list[str] = []
+
+    def fake_gh(name: str, *args: str, **kwargs):
+        endpoint = args[1]
+        if endpoint.startswith("repos/org/app/commits/v1.0.0"):
+            return json.dumps(
+                {
+                    "sha": "1111111111111111111111111111111111111111",
+                    "commit": {
+                        "message": "release v1.0.0\n\nskip-checks: true",
+                        "author": {"name": "Dev"},
+                        "committer": {"date": "2026-12-01T10:00:00Z"},
+                    },
+                }
+            )
+        if endpoint == "repos/org/app/git/ref/heads/hotfix/rollback":
+            raise CliError("gh failed: HTTP 404 Not Found", "error", "", 1)
+        if endpoint == "repos/org/app/git/refs":
+            return json.dumps({"ref": "refs/heads/hotfix/rollback"})
+        if endpoint.startswith("repos/org/app/actions/workflows?"):
+            return json.dumps(
+                {
+                    "workflows": [
+                        {"id": 1, "state": "active", "path": ".github/workflows/deploy.yml"},
+                        {"id": 2, "state": "active", "path": ".github/workflows/push-only.yml"},
+                        {"id": 3, "state": "active", "path": ".github/workflows/commented.yml"},
+                        {"id": 4, "state": "disabled_manually", "path": ".github/workflows/old.yml"},
+                    ]
+                }
+            )
+        if endpoint.startswith("repos/org/app/contents/.github/workflows/deploy.yml"):
+            return json.dumps({"encoding": "base64", "content": b64("on:\n  push:\n  workflow_dispatch:\n")})
+        if endpoint.startswith("repos/org/app/contents/.github/workflows/push-only.yml"):
+            return json.dumps({"encoding": "base64", "content": b64("on: [push, pull_request]\n")})
+        if endpoint.startswith("repos/org/app/contents/.github/workflows/commented.yml"):
+            return json.dumps({"encoding": "base64", "content": b64("on:\n  push:\n  # workflow_dispatch:\n")})
+        if endpoint.endswith("/dispatches") and "POST" in args:
+            if "broken.yml" in endpoint:
+                raise CliError("gh failed: HTTP 422 Unprocessable Entity", "error", "", 1)
+            dispatched.append(endpoint)
+            return ""
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    monkeypatch.setattr(rollback, "_run_cmd", fake_gh)
+    plan = rollback.plan_rollback_full("v1.0.0", repo="https://github.com/org/app")
+    assert plan.ci_plan.reason == "skip-checks: true"
+    assert plan.ci_plan.workflows == ("deploy.yml",)
+
+    res = rollback.execute_rollback(plan.target, plan.resolved, plan.state, plan.actions, ci_plan=plan.ci_plan)
+    assert res["status"] == "pushed"
+    assert res["ci_triggered"] is True
+    assert res["ci"]["dispatched"] == ["deploy.yml"]  # type: ignore[index]
+    assert len(dispatched) == 1
+
+    # Explicit --workflow with HTTP 422 -> partial
+    dispatched.clear()
+    plan_exp = rollback.plan_rollback_full(
+        "v1.0.0", repo="https://github.com/org/app", workflows=["deploy.yml", "broken.yml"]
+    )
+    res_exp = rollback.execute_rollback(
+        plan_exp.target, plan_exp.resolved, plan_exp.state, plan_exp.actions, ci_plan=plan_exp.ci_plan
+    )
+    assert res_exp["status"] == "partial"
+    assert res_exp["branch_pushed"] is True
+    assert "422" in str(res_exp["ci_hint"])
+    assert "gh workflow run broken.yml" in str(res_exp["ci_hint"])
+
+
+def test_list_rollback_refs_skip_ci_flag(tmp_path: Path, monkeypatch):
+    local, _, _, _ = _make_repo_with_origin(tmp_path)
+    (local / "app.txt").write_text("v3\n", encoding="utf-8")
+    _git(local, "add", "app.txt")
+    _git(local, "commit", "-q", "-m", "release v3.0.0", "-m", "notes\n\n[skip ci]")
+    _git(local, "tag", "-a", "v3.0.0", "-m", "annotated tag without marker")
+
+    tags = {t["ref"]: t for t in rollback.list_rollback_refs(str(local), kind="tags", limit=10)}
+    assert tags["v3.0.0"]["skip_ci"] is True
+    assert tags["v1.0.0"]["skip_ci"] is False
+
+    commits = rollback.list_rollback_refs(str(local), kind="commits", limit=10)
+    assert commits[0]["skip_ci"] is True
+    assert commits[1]["skip_ci"] is False
+
+    # GitHub commits
+    def fake_gh(name: str, *args: str, **kwargs):
+        return json.dumps(
+            [
+                {
+                    "sha": "111111111111",
+                    "commit": {"message": "fix\n\nskip-checks: true", "committer": {}, "author": {}},
+                },
+                {"sha": "222222222222", "commit": {"message": "normal", "committer": {}, "author": {}}},
+            ]
+        )
+
+    monkeypatch.setattr(rollback, "_run_cmd", fake_gh)
+    gh_commits = rollback.list_rollback_refs("https://github.com/org/app", kind="commits", limit=5)
+    assert [c["skip_ci"] for c in gh_commits] == [True, False]
+
+    # GitLab tags
+    def fake_glab(name: str, *args: str, **kwargs):
+        return json.dumps(
+            [
+                {"name": "v2", "commit": {"id": "aaaa", "title": "v2", "message": "v2\n\n[ci skip]"}},
+                {"name": "v1", "commit": {"id": "bbbb", "title": "v1", "message": "v1 [no ci]"}},
+            ]
+        )
+
+    monkeypatch.setattr(rollback, "_run_cmd", fake_glab)
+    gl_tags = rollback.list_rollback_refs("https://gitlab.com/g/a", kind="tags", limit=5)
+    assert [t["skip_ci"] for t in gl_tags] == [True, False]
+
+
+def test_yaml_has_workflow_dispatch_formats_and_false_positives():
+    # Positive cases: mapping, block list, zero-indent block list, inline, flow list, quoted "on":/'on':
+    for yaml_text in (
+        "on:\n  push:\n  workflow_dispatch:\n",
+        "on:\n  - push\n  - workflow_dispatch\n",
+        "on:\n- push\n- workflow_dispatch\n",
+        "on: workflow_dispatch\n",
+        '"on": workflow_dispatch\n',
+        "'on': [push, workflow_dispatch]\n",
+        '"on": ["push", "workflow_dispatch"]\n',
+        "on: {push: {}, workflow_dispatch: {}}\n",
+        "'on':\n  'workflow_dispatch':\n",
+    ):
+        assert rollback._yaml_has_workflow_dispatch(yaml_text) is True, yaml_text
+
+    # Negative cases: commented out, push-only, or appearing inside jobs:/run:
+    for yaml_text in (
+        "on:\n  push:\n  # workflow_dispatch:\n",
+        "on: [push] # workflow_dispatch\n",
+        "on:\n  push:\njobs:\n  workflow_dispatch:\n    runs-on: ubuntu-latest\n",
+        "on: push\njobs:\n  build:\n    steps:\n      - run: |\n          workflow_dispatch:\n",
+    ):
+        assert rollback._yaml_has_workflow_dispatch(yaml_text) is False, yaml_text
+
+
+def test_workflow_validation_normalization_and_ghe_hint(monkeypatch):
+    # Empty or invalid --workflow rejected with usage error (exit 2)
+    for bad in ("", "   ", "-flag.yml", "dir/deploy.yml", "deploy yml"):
+        with pytest.raises(CliError) as exc:
+            rollback._normalize_workflow_name(bad)
+        assert exc.value.status == 2
+
+    # .github/workflows/ prefix stripped cleanly
+    assert rollback._normalize_workflow_name(".github/workflows/deploy.yml") == "deploy.yml"
+    assert rollback._normalize_workflow_name("123456") == "123456"
+
+    # Self-hosted GitHub Enterprise hint includes host in --repo and deduplicates workflows
+    def fake_ghe(name: str, *args: str, **kwargs):
+        endpoint = args[args.index("api") + 3] if "--hostname" in args else args[1]
+        if endpoint.startswith("repos/org/app/commits/v1.0.0"):
+            return json.dumps(
+                {
+                    "sha": "1111111111111111111111111111111111111111",
+                    "commit": {
+                        "message": "release [skip ci]",
+                        "author": {"name": "Dev"},
+                        "committer": {"date": "2026-12-01T10:00:00Z"},
+                    },
+                }
+            )
+        if endpoint == "repos/org/app/git/ref/heads/hotfix/rollback":
+            raise CliError("gh failed: HTTP 404 Not Found", "error", "", 1)
+        if endpoint == "repos/org/app/git/refs":
+            return json.dumps({"ref": "refs/heads/hotfix/rollback"})
+        if endpoint.endswith("/dispatches"):
+            raise CliError("gh failed: HTTP 422 Unprocessable Entity", "error", "", 1)
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    monkeypatch.setattr(rollback, "_run_cmd", fake_ghe)
+    plan = rollback.plan_rollback_full(
+        "v1.0.0",
+        repo="https://ghe.example.com/org/app",
+        provider="github",
+        workflows=[".github/workflows/deploy.yml", "deploy.yml"],
+    )
+    assert plan.ci_plan.workflows == ("deploy.yml",)
+    res = rollback.execute_rollback(plan.target, plan.resolved, plan.state, plan.actions, ci_plan=plan.ci_plan)
+    assert res["status"] == "partial"
+    assert "--repo ghe.example.com/org/app" in str(res["ci_hint"])

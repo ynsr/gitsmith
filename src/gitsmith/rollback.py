@@ -5,10 +5,12 @@ at a target tag or commit SHA for either a local git repository or a remote GitH
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -28,6 +30,8 @@ DEFAULT_ROLLBACK_BRANCH = "hotfix/rollback"
 DEFAULT_REMOTE = "origin"
 
 Provider = Literal["local", "github", "gitlab"]
+RemoteProvider = Literal["github", "gitlab"]
+CiMode = Literal["auto", "always", "never"]
 
 _SSH_SCP_RE = re.compile(r"^[^@\s]+@(?P<host>[A-Za-z0-9][A-Za-z0-9.-]*):(?P<path>.+)$")
 _SHORTHAND_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+$")
@@ -35,6 +39,18 @@ _HTTP_404_RE = re.compile(
     r"\bHTTP\s+404\b|\b404\s+(?:Branch\s+|Project\s+)?Not\s+Found\b|\bBranch\s+Not\s+Found\b|\bNot\s+Found\s*\(HTTP\s+404\)",
     re.IGNORECASE,
 )
+_GITLAB_SKIP_CI_RE = re.compile(r"\[(skip ci|ci skip)\]", re.IGNORECASE)
+_GITHUB_SKIP_CI_RE = re.compile(
+    r"\[(skip ci|ci skip|no ci|skip actions|actions skip)\]",
+    re.IGNORECASE,
+)
+_GITHUB_SKIP_CHECKS_RE = re.compile(r"(?mi)^skip-checks:\s*true\s*$")
+_ON_KEY_RE = re.compile(r"^['\"]?on['\"]?\s*:(.*)$")
+_WF_DISPATCH_INLINE_RE = re.compile(r"^['\"]?workflow_dispatch['\"]?$")
+_WF_DISPATCH_FLOW_RE = re.compile(
+    r"(?:^\[.*(?:\b|['\"])workflow_dispatch(?:\b|['\"]).*\]$|^\{.*(?:\b|['\"])workflow_dispatch(?:\b|['\"])\s*:.*\}$)"
+)
+_WF_DISPATCH_BLOCK_RE = re.compile(r"^(?:-\s*['\"]?workflow_dispatch['\"]?\s*$|['\"]?workflow_dispatch['\"]?\s*:)")
 
 
 def _is_404_error(exc: CliError) -> bool:
@@ -81,10 +97,36 @@ class ResolvedCommit:
     subject: str = ""
     author: str = ""
     date: str = ""
+    message: str = ""
 
     @property
     def short_sha(self) -> str:
         return self.sha[:12]
+
+
+@dataclass(frozen=True)
+class CiPlan:
+    """Planned explicit CI trigger action after a rollback push/update."""
+
+    mode: CiMode = "auto"
+    should_trigger: bool = False
+    reason: str | None = None
+    remote_target: RepoTarget | None = None
+    workflows: tuple[str, ...] = ()
+    actions: tuple[str, ...] = ()
+    error: str = ""
+    hint: str = ""
+
+
+@dataclass(frozen=True)
+class RollbackPlan:
+    """Complete validated rollback plan including optional CI trigger plan."""
+
+    target: RepoTarget
+    resolved: ResolvedCommit
+    state: BranchState
+    actions: list[str]
+    ci_plan: CiPlan = field(default_factory=CiPlan)
 
 
 @dataclass(frozen=True)
@@ -291,14 +333,19 @@ def _resolve_ref_local(repo: GitRepo, ref: str, remote: str = DEFAULT_REMOTE) ->
             2,
         )
     sha = sha_out.strip()
-    meta = _run_git(repo.root, "show", "-s", "--format=%s%n%an%n%cI", sha, check=False) or ""
-    lines = meta.splitlines()
+    meta = _run_git(repo.root, "show", "-s", "--format=%an%x1f%cI%x1f%B", sha, check=False) or ""
+    parts = meta.split("\x1f", 2)
+    author = parts[0] if len(parts) > 0 else ""
+    date = _to_utc_iso(parts[1]) if len(parts) > 1 else ""
+    full_msg = parts[2].rstrip("\n") if len(parts) > 2 else ""
+    subject = full_msg.splitlines()[0] if full_msg else ""
     return ResolvedCommit(
         ref=ref,
         sha=sha,
-        subject=lines[0] if len(lines) > 0 else "",
-        author=lines[1] if len(lines) > 1 else "",
-        date=_to_utc_iso(lines[2]) if len(lines) > 2 else "",
+        subject=subject,
+        author=author,
+        date=date,
+        message=full_msg,
     )
 
 
@@ -333,7 +380,9 @@ def _inspect_branch_local(repo: GitRepo, remote: str, branch: str) -> BranchStat
     )
 
 
-def _list_refs_local(repo: GitRepo, kind: str, limit: int) -> list[dict[str, str]]:
+def _list_refs_local(
+    repo: GitRepo, kind: str, limit: int, remote_provider: RemoteProvider | None = None
+) -> list[dict[str, object]]:
     if kind == "tags":
         out = (
             _run_git(
@@ -341,20 +390,45 @@ def _list_refs_local(repo: GitRepo, kind: str, limit: int) -> list[dict[str, str
                 "for-each-ref",
                 "--sort=-creatordate",
                 f"--count={limit}",
-                "--format=%(refname:short)%09%(*objectname)%09%(objectname)%09%(creatordate:iso-strict)%09%(subject)",
+                "--format=%(refname:short)%09%(*objectname)%09%(objectname)%09%(creatordate:iso-strict)%09%(subject)%09%(*objecttype)%09%(objecttype)",
                 "refs/tags",
                 check=False,
             )
             or ""
         )
-        rows: list[dict[str, str]] = []
+        parsed: list[tuple[str, str, str, str, bool]] = []
         for line in out.splitlines():
             parts = line.split("\t")
-            if len(parts) < 5:
+            if len(parts) < 7:
                 continue
-            tag, peeled, obj, date, subject = parts[:5]
-            sha = peeled or obj
-            rows.append({"kind": "tag", "ref": tag, "sha": sha[:12], "date": _to_utc_iso(date), "subject": subject})
+            tag, peeled, obj, date, subject, peeled_type, obj_type = parts[:7]
+            is_commit = (peeled_type or obj_type) == "commit"
+            parsed.append((tag, peeled or obj, date, subject, is_commit))
+
+        msg_by_sha: dict[str, str] = {}
+        shas = list(dict.fromkeys(sha for _, sha, _, _, is_commit in parsed if sha and is_commit))
+        if shas:
+            log_out = _run_git(repo.root, "log", "--no-walk", "--format=%H%x1f%B%x1e", *shas, check=False) or ""
+            for rec in log_out.split("\x1e"):
+                rec = rec.strip("\n")
+                if "\x1f" not in rec:
+                    continue
+                c_sha, c_msg = rec.split("\x1f", 1)
+                msg_by_sha[c_sha.strip()] = c_msg
+
+        rows: list[dict[str, object]] = []
+        for tag, sha, date, subject, _ in parsed:
+            full_msg = msg_by_sha.get(sha, subject)
+            rows.append(
+                {
+                    "kind": "tag",
+                    "ref": tag,
+                    "sha": sha[:12],
+                    "date": _to_utc_iso(date),
+                    "skip_ci": bool(detect_skip_ci(full_msg, remote_provider)),
+                    "subject": subject,
+                }
+            )
         return rows
 
     out = (
@@ -362,17 +436,20 @@ def _list_refs_local(repo: GitRepo, kind: str, limit: int) -> list[dict[str, str
             repo.root,
             "log",
             f"-n{limit}",
-            "--format=%H%x09%cI%x09%an%x09%s",
+            "--format=%H%x1f%cI%x1f%an%x1f%s%x1f%B%x1e",
             check=False,
         )
         or ""
     )
     rows = []
-    for line in out.splitlines():
-        parts = line.split("\t")
-        if len(parts) < 4:
+    for rec in out.split("\x1e"):
+        rec = rec.strip("\n")
+        if not rec:
             continue
-        sha, date, author, subject = parts[:4]
+        parts = rec.split("\x1f", 4)
+        if len(parts) < 5:
+            continue
+        sha, date, author, subject, full_msg = parts
         rows.append(
             {
                 "kind": "commit",
@@ -380,6 +457,7 @@ def _list_refs_local(repo: GitRepo, kind: str, limit: int) -> list[dict[str, str
                 "sha": sha[:12],
                 "date": _to_utc_iso(date),
                 "author": author,
+                "skip_ci": bool(detect_skip_ci(full_msg, remote_provider)),
                 "subject": subject,
             }
         )
@@ -426,8 +504,16 @@ def _resolve_ref_github(target: RepoTarget, ref: str) -> ResolvedCommit:
     commit = data.get("commit") or {}
     author = (commit.get("author") or {}).get("name") or ""
     committer_date = (commit.get("committer") or {}).get("date") or (commit.get("author") or {}).get("date") or ""
-    message = str(commit.get("message") or "").splitlines()[0] if commit.get("message") else ""
-    return ResolvedCommit(ref=ref, sha=str(data["sha"]), subject=message, author=str(author), date=str(committer_date))
+    full_msg = str(commit.get("message") or "")
+    subject = full_msg.splitlines()[0] if full_msg else ""
+    return ResolvedCommit(
+        ref=ref,
+        sha=str(data["sha"]),
+        subject=subject,
+        author=str(author),
+        date=str(committer_date),
+        message=full_msg,
+    )
 
 
 def _inspect_branch_github(target: RepoTarget, branch: str, *, verify_repo: bool = False) -> BranchState:
@@ -458,7 +544,7 @@ def _inspect_branch_github(target: RepoTarget, branch: str, *, verify_repo: bool
     )
 
 
-def _list_refs_github(target: RepoTarget, kind: str, limit: int) -> list[dict[str, str]]:
+def _list_refs_github(target: RepoTarget, kind: str, limit: int) -> list[dict[str, object]]:
     per_page = max(1, min(limit, 100))
     if kind == "tags":
         data = _gh_api_json(target, f"repos/{target.project_path}/tags?per_page={per_page}")
@@ -470,6 +556,7 @@ def _list_refs_github(target: RepoTarget, kind: str, limit: int) -> list[dict[st
                 "ref": str(item.get("name", "")),
                 "sha": str((item.get("commit") or {}).get("sha", ""))[:12],
                 "date": "",
+                "skip_ci": False,
                 "subject": "",
             }
             for item in data[:limit]
@@ -479,7 +566,7 @@ def _list_refs_github(target: RepoTarget, kind: str, limit: int) -> list[dict[st
     data = _gh_api_json(target, f"repos/{target.project_path}/commits?per_page={per_page}")
     if not isinstance(data, list):
         return []
-    rows: list[dict[str, str]] = []
+    rows: list[dict[str, object]] = []
     for item in data[:limit]:
         if not isinstance(item, dict):
             continue
@@ -492,6 +579,7 @@ def _list_refs_github(target: RepoTarget, kind: str, limit: int) -> list[dict[st
                 "sha": str(item.get("sha", ""))[:12],
                 "date": str((commit.get("committer") or {}).get("date") or ""),
                 "author": str((commit.get("author") or {}).get("name") or ""),
+                "skip_ci": bool(detect_skip_ci(msg, "github")),
                 "subject": msg.splitlines()[0] if msg else "",
             }
         )
@@ -548,12 +636,16 @@ def _resolve_ref_gitlab(target: RepoTarget, ref: str) -> ResolvedCommit:
             "verify the tag or commit SHA via `gitsmith rollback refs --repo <url>`",
             2,
         )
+    title = str(data.get("title") or "")
+    full_msg = str(data.get("message") or title)
+    subject = title or (full_msg.splitlines()[0] if full_msg else "")
     return ResolvedCommit(
         ref=ref,
         sha=str(data["id"]),
-        subject=str(data.get("title") or ""),
+        subject=subject,
         author=str(data.get("author_name") or ""),
         date=str(data.get("committed_date") or data.get("created_at") or ""),
+        message=full_msg,
     )
 
 
@@ -580,24 +672,26 @@ def _inspect_branch_gitlab(target: RepoTarget, branch: str, *, verify_repo: bool
     )
 
 
-def _list_refs_gitlab(target: RepoTarget, kind: str, limit: int) -> list[dict[str, str]]:
+def _list_refs_gitlab(target: RepoTarget, kind: str, limit: int) -> list[dict[str, object]]:
     proj = quote(target.project_path, safe="")
     per_page = max(1, min(limit, 100))
     if kind == "tags":
         data = _glab_api_json(target, f"projects/{proj}/repository/tags?per_page={per_page}")
         if not isinstance(data, list):
             return []
-        rows: list[dict[str, str]] = []
+        rows: list[dict[str, object]] = []
         for item in data[:limit]:
             if not isinstance(item, dict):
                 continue
             commit = item.get("commit") or {}
+            msg = str(commit.get("message") or commit.get("title") or "")
             rows.append(
                 {
                     "kind": "tag",
                     "ref": str(item.get("name", "")),
                     "sha": str(commit.get("id", ""))[:12],
                     "date": str(commit.get("committed_date") or commit.get("created_at") or ""),
+                    "skip_ci": bool(detect_skip_ci(msg, "gitlab")),
                     "subject": str(commit.get("title") or ""),
                 }
             )
@@ -613,11 +707,374 @@ def _list_refs_gitlab(target: RepoTarget, kind: str, limit: int) -> list[dict[st
             "sha": str(item.get("id", ""))[:12],
             "date": str(item.get("committed_date") or item.get("created_at") or ""),
             "author": str(item.get("author_name") or ""),
+            "skip_ci": bool(detect_skip_ci(str(item.get("message") or item.get("title") or ""), "gitlab")),
             "subject": str(item.get("title") or ""),
         }
         for item in data[:limit]
         if isinstance(item, dict)
     ]
+
+
+# ── CI skip detection & explicit trigger ─────────────────────────────────
+
+
+def detect_skip_ci(message: str, provider: RemoteProvider | None = None) -> str | None:
+    """Return the matched skip-CI directive in a full commit message, or None."""
+    if not message:
+        return None
+    if provider == "gitlab":
+        m = _GITLAB_SKIP_CI_RE.search(message)
+        return m.group(0) if m else None
+    if provider == "github":
+        m = _GITHUB_SKIP_CI_RE.search(message)
+        if m:
+            return m.group(0)
+        m2 = _GITHUB_SKIP_CHECKS_RE.search(message)
+        return m2.group(0).strip() if m2 else None
+    # Unknown provider (e.g., local repo with unrecognized remote): check union of directives
+    m = _GITHUB_SKIP_CI_RE.search(message)
+    if m:
+        return m.group(0)
+    m2 = _GITHUB_SKIP_CHECKS_RE.search(message)
+    return m2.group(0).strip() if m2 else None
+
+
+def _resolve_remote_target_for_ci(target: RepoTarget, remote: str) -> tuple[RepoTarget | None, str]:
+    """Resolve the remote GitHub/GitLab RepoTarget for CI triggering."""
+    if target.provider in ("github", "gitlab"):
+        return target, ""
+    if target.local_path is None:
+        return None, ""
+    remote_url = GitRepo(target.local_path).remote_url(remote)
+    if not remote_url:
+        return None, ""
+    try:
+        resolved = parse_repo_target(remote_url)
+    except CliError:
+        return None, remote_url
+    if resolved.provider in ("github", "gitlab"):
+        return resolved, remote_url
+    return None, remote_url
+
+
+def _yaml_has_workflow_dispatch(yaml_text: str) -> bool:
+    """Return True if a GitHub Actions workflow YAML declares a workflow_dispatch trigger under top-level `on:`."""
+    in_on = False
+    child_indent: int | None = None
+    for raw_line in yaml_text.splitlines():
+        expanded = raw_line.replace("\t", "  ")
+        no_comment = re.sub(r"#.*$", "", expanded)
+        stripped = no_comment.strip()
+        if not stripped:
+            continue
+        indent = len(no_comment) - len(no_comment.lstrip(" "))
+        if not in_on:
+            if indent == 0:
+                m = _ON_KEY_RE.match(stripped)
+                if m:
+                    rest = m.group(1).strip()
+                    if rest:
+                        if _WF_DISPATCH_INLINE_RE.match(rest) or _WF_DISPATCH_FLOW_RE.match(rest):
+                            return True
+                    else:
+                        in_on = True
+                        child_indent = None
+            continue
+
+        if indent == 0 and not stripped.startswith("-"):
+            in_on = False
+            continue
+        if child_indent is None:
+            child_indent = indent
+        if indent == child_indent and _WF_DISPATCH_BLOCK_RE.match(stripped):
+            return True
+    return False
+
+
+def _normalize_workflow_name(workflow: str) -> str:
+    """Validate and normalize a GitHub workflow file name or numeric ID."""
+    val = workflow.strip()
+    if val.startswith(".github/workflows/"):
+        val = val[len(".github/workflows/") :]
+    if (
+        not val
+        or val.startswith("-")
+        or "/" in val
+        or "\\" in val
+        or ".." in val
+        or any(c.isspace() or ord(c) < 32 for c in val)
+    ):
+        raise CliError(
+            f"invalid --workflow value: {workflow!r}",
+            "usage",
+            "pass a GitHub workflow file name (e.g. deploy.yml) or numeric workflow ID",
+            2,
+        )
+    return val
+
+
+def _gh_repo_arg(target: RepoTarget) -> str:
+    """Format `--repo` argument for `gh workflow run` (includes host for GitHub Enterprise)."""
+    if target.host and target.host.lower() != "github.com":
+        return f"{target.host}/{target.project_path}"
+    return target.project_path
+
+
+def _discover_github_dispatch_workflows(remote_target: RepoTarget, ref_sha: str) -> list[str]:
+    """List active GitHub Actions workflows whose YAML declares workflow_dispatch."""
+    data = _gh_api_json(remote_target, f"repos/{remote_target.project_path}/actions/workflows?per_page=100")
+    if not isinstance(data, dict):
+        return []
+    workflows = data.get("workflows")
+    if not isinstance(workflows, list):
+        return []
+    matched: list[str] = []
+    for wf in workflows:
+        if not isinstance(wf, dict) or wf.get("state") != "active":
+            continue
+        path = str(wf.get("path") or "").strip()
+        if not path:
+            continue
+        path_enc = quote(path, safe="/")
+        content_data = _gh_api_json(
+            remote_target,
+            f"repos/{remote_target.project_path}/contents/{path_enc}?ref={quote(ref_sha, safe='')}",
+            allow_404=True,
+        )
+        if not isinstance(content_data, dict):
+            continue
+        raw_content = str(content_data.get("content") or "")
+        encoding = str(content_data.get("encoding") or "").lower()
+        if not raw_content:
+            continue
+        if encoding == "base64":
+            try:
+                yaml_text = base64.b64decode(raw_content).decode("utf-8", errors="ignore")
+            except (ValueError, OSError):
+                continue
+        else:
+            yaml_text = raw_content
+        if _yaml_has_workflow_dispatch(yaml_text):
+            wf_name = Path(path).name
+            matched.append(wf_name)
+    return matched
+
+
+def plan_ci_trigger(
+    target: RepoTarget,
+    resolved: ResolvedCommit,
+    state: BranchState,
+    *,
+    branch: str = DEFAULT_ROLLBACK_BRANCH,
+    remote: str = DEFAULT_REMOTE,
+    ci_mode: CiMode = "auto",
+    workflows: Sequence[str] | None = None,
+) -> CiPlan:
+    """Determine whether CI should be explicitly triggered after rollback and build its actions."""
+    if ci_mode not in ("auto", "always", "never"):
+        raise CliError(f"invalid --ci mode: {ci_mode}", "usage", "valid values: auto|always|never", 2)
+
+    wf_list = list(dict.fromkeys(_normalize_workflow_name(w) for w in (workflows or ())))
+    remote_target, remote_url = _resolve_remote_target_for_ci(target, remote)
+    remote_provider: RemoteProvider | None = (
+        remote_target.provider if remote_target and remote_target.provider in ("github", "gitlab") else None
+    )
+
+    if wf_list and remote_provider == "gitlab":
+        raise CliError(
+            "--workflow is only supported for GitHub repositories",
+            "usage",
+            "omit --workflow when targeting a GitLab repository",
+            2,
+        )
+
+    if ci_mode == "never":
+        return CiPlan(mode=ci_mode, should_trigger=False, remote_target=remote_target, workflows=tuple(wf_list))
+
+    reason: str | None = None
+    if ci_mode == "always":
+        reason = "always"
+    else:
+        skip_match = detect_skip_ci(resolved.message or resolved.subject, remote_provider)
+        if skip_match:
+            reason = skip_match
+        elif state.exists_remote and state.remote_sha and state.remote_sha == resolved.sha:
+            reason = "same_sha"
+
+    if not reason:
+        return CiPlan(mode=ci_mode, should_trigger=False, remote_target=remote_target, workflows=tuple(wf_list))
+
+    if remote_target is None or remote_provider is None:
+        loc = f"'{remote_url}'" if remote_url else f"remote '{remote}'"
+        return CiPlan(
+            mode=ci_mode,
+            should_trigger=True,
+            reason=reason,
+            remote_target=None,
+            workflows=tuple(wf_list),
+            error=f"cannot resolve a GitHub or GitLab host from {loc} to trigger CI ({reason})",
+            hint=f"trigger the pipeline/workflow manually for branch '{branch}' on your git host",
+        )
+
+    if remote_provider == "gitlab":
+        proj = quote(remote_target.project_path, safe="")
+        host_flag = f" --hostname {remote_target.host}" if remote_target.host.lower() != "gitlab.com" else ""
+        cmd = f"glab api{host_flag} -X POST projects/{proj}/pipeline -f ref={branch}"
+        return CiPlan(
+            mode=ci_mode,
+            should_trigger=True,
+            reason=reason,
+            remote_target=remote_target,
+            actions=(cmd,),
+        )
+
+    # GitHub
+    gh_repo = _gh_repo_arg(remote_target)
+    selected_wfs = wf_list
+    if not selected_wfs:
+        try:
+            selected_wfs = _discover_github_dispatch_workflows(remote_target, resolved.sha)
+        except CliError as exc:
+            return CiPlan(
+                mode=ci_mode,
+                should_trigger=True,
+                reason=reason,
+                remote_target=remote_target,
+                error=f"failed to discover GitHub workflows ({exc})",
+                hint=f"dispatch manually: gh workflow run <workflow.yml> --repo {gh_repo} --ref {branch}",
+            )
+        if not selected_wfs:
+            return CiPlan(
+                mode=ci_mode,
+                should_trigger=True,
+                reason=reason,
+                remote_target=remote_target,
+                error=f"no active GitHub workflows with workflow_dispatch found on {remote_target.project_path}",
+                hint=(
+                    f"add `on: workflow_dispatch` or pass --workflow <file|id>, or run: "
+                    f"gh workflow run <workflow.yml> --repo {gh_repo} --ref {branch}"
+                ),
+            )
+
+    host_flag = f" --hostname {remote_target.host}" if remote_target.host.lower() != "github.com" else ""
+    cmds = tuple(
+        f"gh api{host_flag} -X POST repos/{remote_target.project_path}/"
+        f"actions/workflows/{quote(wf, safe='')}/dispatches "
+        f"-f ref={branch}"
+        for wf in selected_wfs
+    )
+    return CiPlan(
+        mode=ci_mode,
+        should_trigger=True,
+        reason=reason,
+        remote_target=remote_target,
+        workflows=tuple(selected_wfs),
+        actions=cmds,
+    )
+
+
+def _trigger_ci(ci_plan: CiPlan, *, branch: str) -> dict[str, object]:
+    """Execute a planned CI trigger; never raises (returns structured result with optional error/hint)."""
+    if ci_plan.error or ci_plan.remote_target is None:
+        return {
+            "triggered": False,
+            "reason": ci_plan.reason or "",
+            "provider": ci_plan.remote_target.provider if ci_plan.remote_target else "",
+            "error": ci_plan.error or "unable to trigger CI: missing remote target",
+            "hint": ci_plan.hint,
+        }
+
+    remote_target = ci_plan.remote_target
+    if remote_target.provider == "gitlab":
+        proj = quote(remote_target.project_path, safe="")
+        host_flag = f" --hostname {remote_target.host}" if remote_target.host.lower() != "gitlab.com" else ""
+        retry_cmd = (
+            ci_plan.actions[0]
+            if ci_plan.actions
+            else f"glab api{host_flag} -X POST projects/{proj}/pipeline -f ref={branch}"
+        )
+        try:
+            data = _glab_api_json(
+                remote_target,
+                f"projects/{proj}/pipeline",
+                "-X",
+                "POST",
+                "-f",
+                f"ref={branch}",
+            )
+        except CliError as exc:
+            err_str = str(exc)
+            if "400" in err_str:
+                hint = (
+                    "GitLab returned HTTP 400 (check workflow:rules/job rules — API pipelines use "
+                    f"CI_PIPELINE_SOURCE == \"api\", not \"push\"); retry: {retry_cmd}"
+                )
+            else:
+                hint = f"retry manually: {retry_cmd}"
+            return {
+                "triggered": False,
+                "reason": ci_plan.reason or "",
+                "provider": "gitlab",
+                "error": f"failed to trigger GitLab pipeline: {err_str}",
+                "hint": hint,
+            }
+        info = data if isinstance(data, dict) else {}
+        return {
+            "triggered": True,
+            "reason": ci_plan.reason or "",
+            "provider": "gitlab",
+            "pipeline_id": info.get("id"),
+            "status": str(info.get("status") or ""),
+            "web_url": str(info.get("web_url") or ""),
+        }
+
+    # GitHub
+    gh_repo = _gh_repo_arg(remote_target)
+    dispatched: list[str] = []
+    failed: list[dict[str, str]] = []
+    hints: list[str] = []
+    for wf in ci_plan.workflows:
+        wf_enc = quote(wf, safe="")
+        try:
+            _gh_api_json(
+                remote_target,
+                f"repos/{remote_target.project_path}/actions/workflows/{wf_enc}/dispatches",
+                "-X",
+                "POST",
+                "-f",
+                f"ref={branch}",
+            )
+            dispatched.append(wf)
+        except CliError as exc:
+            err_str = str(exc)
+            failed.append({"workflow": wf, "error": err_str})
+            if "422" in err_str:
+                hints.append(
+                    f"workflow '{wf}' returned HTTP 422 (missing workflow_dispatch trigger or required inputs): "
+                    f"gh workflow run {wf} --repo {gh_repo} --ref {branch}"
+                )
+            else:
+                hints.append(f"gh workflow run {wf} --repo {gh_repo} --ref {branch}")
+
+    if failed:
+        failed_names = ", ".join(f["workflow"] for f in failed)
+        return {
+            "triggered": len(dispatched) > 0,
+            "reason": ci_plan.reason or "",
+            "provider": "github",
+            "dispatched": dispatched,
+            "failed": failed,
+            "error": f"failed to dispatch GitHub workflow(s): {failed_names}",
+            "hint": "; ".join(hints),
+        }
+
+    return {
+        "triggered": True,
+        "reason": ci_plan.reason or "",
+        "provider": "github",
+        "dispatched": dispatched,
+        "failed": [],
+    }
 
 
 # ── High-level public API ────────────────────────────────────────────────
@@ -664,20 +1121,24 @@ def list_rollback_refs(
     kind: str = "tags",
     limit: int = 20,
     provider: str | None = None,
-) -> list[dict[str, str]]:
+) -> list[dict[str, object]]:
     """List recent tags or commits available as rollback targets."""
     if kind not in ("tags", "commits"):
         raise CliError(f"invalid --kind: {kind}", "usage", "valid values: tags|commits", 2)
     target = parse_repo_target(repo, provider=provider)
     if target.provider == "local":
         assert target.local_path is not None
-        return _list_refs_local(GitRepo(target.local_path), kind, limit)
+        remote_target, _ = _resolve_remote_target_for_ci(target, DEFAULT_REMOTE)
+        remote_provider: RemoteProvider | None = (
+            remote_target.provider if remote_target and remote_target.provider in ("github", "gitlab") else None
+        )
+        return _list_refs_local(GitRepo(target.local_path), kind, limit, remote_provider=remote_provider)
     if target.provider == "github":
         return _list_refs_github(target, kind, limit)
     return _list_refs_gitlab(target, kind, limit)
 
 
-def plan_rollback(
+def plan_rollback_full(
     ref: str,
     *,
     repo: str | None = None,
@@ -688,11 +1149,15 @@ def plan_rollback(
     checkout: bool = False,
     fetch: bool = True,
     dry_run: bool = False,
-) -> tuple[RepoTarget, ResolvedCommit, BranchState, list[str]]:
-    """Validate inputs, resolve target commit, inspect existing branch, and build exact action plan."""
+    ci_mode: CiMode = "auto",
+    workflows: Sequence[str] | None = None,
+) -> RollbackPlan:
+    """Validate inputs, resolve target commit, inspect existing branch, and build exact action + CI plan."""
     ref = validate_ref_name(ref)
     branch = validate_branch_name(branch)
     remote = validate_remote_name(remote)
+    if ci_mode not in ("auto", "always", "never"):
+        raise CliError(f"invalid --ci mode: {ci_mode}", "usage", "valid values: auto|always|never", 2)
     target = parse_repo_target(repo, provider=provider)
 
     if target.provider != "local" and checkout:
@@ -747,9 +1212,7 @@ def plan_rollback(
             actions.append(f"git branch -f {branch} {resolved.sha}")
         push_cmd = f"git push --force {remote} {branch}" if force else f"git push -u {remote} {branch}"
         actions.append(push_cmd)
-        return target, resolved, state, actions
-
-    if target.provider == "github":
+    elif target.provider == "github":
         resolved = _resolve_ref_github(target, ref)
         state = _inspect_branch_github(target, branch)
         if state.exists_remote and not force:
@@ -769,35 +1232,78 @@ def plan_rollback(
             actions = [
                 f"gh api -X POST repos/{target.project_path}/git/refs -f ref=refs/heads/{branch} -f sha={resolved.sha}"
             ]
-        return target, resolved, state, actions
+    else:
+        # GitLab
+        resolved = _resolve_ref_gitlab(target, ref)
+        state = _inspect_branch_gitlab(target, branch)
+        if state.exists_remote and not force:
+            raise CliError(
+                f"remote branch '{branch}' already exists on {target.display} at {(state.remote_sha or '')[:12]}",
+                "error",
+                "pass --force to delete & recreate it, or --branch <name> to use a different branch",
+                1,
+            )
+        if state.exists_remote and state.protected:
+            raise CliError(
+                f"remote branch '{branch}' is protected on GitLab ({target.display})",
+                "error",
+                (
+                    "unprotect the branch in GitLab settings first (gitsmith never auto-unprotects branches), "
+                    "or use --branch <name>"
+                ),
+                1,
+            )
+        proj = quote(target.project_path, safe="")
+        br_enc = quote(branch, safe="")
+        actions = []
+        if state.exists_remote:
+            actions.append(f"glab api -X DELETE projects/{proj}/repository/branches/{br_enc}")
+        actions.append(f"glab api -X POST projects/{proj}/repository/branches -f branch={branch} -f ref={resolved.sha}")
 
-    # GitLab
-    resolved = _resolve_ref_gitlab(target, ref)
-    state = _inspect_branch_gitlab(target, branch)
-    if state.exists_remote and not force:
-        raise CliError(
-            f"remote branch '{branch}' already exists on {target.display} at {(state.remote_sha or '')[:12]}",
-            "error",
-            "pass --force to delete & recreate it, or --branch <name> to use a different branch",
-            1,
-        )
-    if state.exists_remote and state.protected:
-        raise CliError(
-            f"remote branch '{branch}' is protected on GitLab ({target.display})",
-            "error",
-            (
-                "unprotect the branch in GitLab settings first (gitsmith never auto-unprotects branches), "
-                "or use --branch <name>"
-            ),
-            1,
-        )
-    proj = quote(target.project_path, safe="")
-    br_enc = quote(branch, safe="")
-    actions = []
-    if state.exists_remote:
-        actions.append(f"glab api -X DELETE projects/{proj}/repository/branches/{br_enc}")
-    actions.append(f"glab api -X POST projects/{proj}/repository/branches -f branch={branch} -f ref={resolved.sha}")
-    return target, resolved, state, actions
+    ci_plan = plan_ci_trigger(
+        target,
+        resolved,
+        state,
+        branch=branch,
+        remote=remote,
+        ci_mode=ci_mode,
+        workflows=workflows,
+    )
+    if ci_plan.actions:
+        actions.extend(ci_plan.actions)
+
+    return RollbackPlan(target=target, resolved=resolved, state=state, actions=actions, ci_plan=ci_plan)
+
+
+def plan_rollback(
+    ref: str,
+    *,
+    repo: str | None = None,
+    branch: str = DEFAULT_ROLLBACK_BRANCH,
+    remote: str = DEFAULT_REMOTE,
+    provider: str | None = None,
+    force: bool = False,
+    checkout: bool = False,
+    fetch: bool = True,
+    dry_run: bool = False,
+    ci_mode: CiMode = "auto",
+    workflows: Sequence[str] | None = None,
+) -> tuple[RepoTarget, ResolvedCommit, BranchState, list[str]]:
+    """Validate inputs, resolve target commit, inspect existing branch, and build exact action plan."""
+    plan = plan_rollback_full(
+        ref,
+        repo=repo,
+        branch=branch,
+        remote=remote,
+        provider=provider,
+        force=force,
+        checkout=checkout,
+        fetch=fetch,
+        dry_run=dry_run,
+        ci_mode=ci_mode,
+        workflows=workflows,
+    )
+    return plan.target, plan.resolved, plan.state, plan.actions
 
 
 def execute_rollback(
@@ -811,10 +1317,23 @@ def execute_rollback(
     force: bool = False,
     checkout: bool = False,
     dry_run: bool = False,
+    ci_mode: CiMode = "auto",
+    workflows: Sequence[str] | None = None,
+    ci_plan: CiPlan | None = None,
 ) -> dict[str, object]:
     """Execute a pre-validated rollback plan (or return dry-run result without mutating)."""
     branch = validate_branch_name(branch)
     remote = validate_remote_name(remote)
+    if ci_plan is None:
+        ci_plan = plan_ci_trigger(
+            target,
+            resolved,
+            state,
+            branch=branch,
+            remote=remote,
+            ci_mode=ci_mode,
+            workflows=workflows,
+        )
     if not dry_run:
         if target.provider == "local":
             assert target.local_path is not None
@@ -914,8 +1433,22 @@ def execute_rollback(
                     ) from None
                 raise
 
+    status = "dry_run" if dry_run else "pushed"
+    branch_pushed = not dry_run
+    ci_result: dict[str, object] | None = None
+    ci_error = ci_plan.error if dry_run else ""
+    ci_hint = ci_plan.hint if dry_run else ""
+
+    if not dry_run and ci_plan.should_trigger:
+        ci_result = _trigger_ci(ci_plan, branch=branch)
+        if ci_result.get("error"):
+            status = "partial"
+            ci_error = str(ci_result.get("error") or "")
+            ci_hint = str(ci_result.get("hint") or "")
+
     return {
-        "status": "dry_run" if dry_run else "pushed",
+        "status": status,
+        "branch_pushed": branch_pushed,
         "provider": target.provider,
         "repo": target.display,
         "branch": branch,
@@ -931,4 +1464,10 @@ def execute_rollback(
         "dry_run": dry_run,
         "branch_url": state.branch_url,
         "actions": actions,
+        "ci_mode": ci_plan.mode,
+        "ci_skip_reason": ci_plan.reason or "",
+        "ci_triggered": bool(ci_result and ci_result.get("triggered")),
+        "ci": ci_result,
+        "ci_error": ci_error,
+        "ci_hint": ci_hint,
     }

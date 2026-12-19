@@ -179,3 +179,26 @@ def test_completions_show_and_install(tmp_path: Path):
     # Idempotent second run
     path2, changed2 = install_completion("bash", dest=target)
     assert path2 == target and changed2 is False
+
+
+def test_rollback_apply_partial_ci_failure_exits_4_with_valid_json(tmp_path: Path):
+    """When CI trigger fails after a successful push, exit 4 and emit valid JSON on stdout."""
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+
+    local = tmp_path / "app"
+    subprocess.run(["git", "clone", "-q", str(bare), str(local)], check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=local, check=True)
+    subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=local, check=True)
+    subprocess.run(["git", "commit", "--allow-empty", "-q", "-m", "release v1.0.0\n\n[skip ci]"], cwd=local, check=True)
+    subprocess.run(["git", "tag", "v1.0.0"], cwd=local, check=True)
+    subprocess.run(["git", "push", "-q", "-u", "origin", "HEAD"], cwd=local, check=True)
+
+    res = runner.invoke(app, ["rollback", "apply", "v1.0.0", "--repo", str(local), "--no-fetch", "--yes", "--json"])
+    assert res.exit_code == 4, res.output
+    payload = json.loads(res.stdout)
+    assert payload["status"] == "partial"
+    assert payload["branch_pushed"] is True
+    assert payload["ci_skip_reason"] == "[skip ci]"
+    assert payload["ci_triggered"] is False
+    assert payload["ci_error"]
