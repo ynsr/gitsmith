@@ -9,11 +9,19 @@ import json
 import os
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote, urlparse
 
-from .git_utils import GitRepo, _run_cmd, _run_git
+from .git_utils import (
+    GitRepo,
+    _run_cmd,
+    _run_git,
+    validate_branch_name,
+    validate_ref_name,
+    validate_remote_name,
+)
 from .output import CliError
 
 DEFAULT_ROLLBACK_BRANCH = "hotfix/rollback"
@@ -21,8 +29,30 @@ DEFAULT_REMOTE = "origin"
 
 Provider = Literal["local", "github", "gitlab"]
 
-_SSH_SCP_RE = re.compile(r"^(?:[^@]+@)?(?P<host>[A-Za-z0-9.-]+):(?P<path>.+)$")
+_SSH_SCP_RE = re.compile(r"^[^@\s]+@(?P<host>[A-Za-z0-9][A-Za-z0-9.-]*):(?P<path>.+)$")
 _SHORTHAND_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+$")
+_HTTP_404_RE = re.compile(
+    r"\bHTTP\s+404\b|\b404\s+(?:Branch\s+|Project\s+)?Not\s+Found\b|\bBranch\s+Not\s+Found\b|\bNot\s+Found\s*\(HTTP\s+404\)",
+    re.IGNORECASE,
+)
+
+
+def _is_404_error(exc: CliError) -> bool:
+    return bool(_HTTP_404_RE.search(str(exc)))
+
+
+def _to_utc_iso(ts: str) -> str:
+    """Normalize an ISO-8601 timestamp string to UTC (Z); return original on parse failure."""
+    raw = ts.strip()
+    if not raw:
+        return ""
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return raw
+        return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return raw
 
 
 @dataclass(frozen=True)
@@ -91,19 +121,26 @@ def _configured_hosts(config_path: Path, section: str | None = None) -> set[str]
                     hosts.add(key.lower())
         return hosts
 
-    # glab config.yml: keys under `hosts:` indented by 2 spaces
+    # glab config.yml: keys under `hosts:` (supports arbitrary child indentation & inline comments)
     in_section = False
+    section_indent: int | None = None
     for line in lines:
-        stripped = line.strip()
+        expanded = line.replace("\t", "  ")
+        stripped = expanded.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if not line.startswith((" ", "\t")):
-            in_section = stripped.rstrip(":") == section
+        if not expanded.startswith(" "):
+            head = stripped.split("#", 1)[0].strip()
+            in_section = head.rstrip(":") == section and head.endswith(":")
+            section_indent = None
             continue
         if in_section:
-            indent = len(line) - len(line.lstrip(" "))
-            if indent == 2 and ":" in stripped:
-                key = stripped.split(":", 1)[0].strip().strip("'\"")
+            indent = len(expanded) - len(expanded.lstrip(" "))
+            if section_indent is None:
+                section_indent = indent
+            if indent == section_indent and ":" in stripped:
+                key_part = stripped.split("#", 1)[0].strip()
+                key = key_part.split(":", 1)[0].strip().strip("'\"")
                 if "." in key:
                     hosts.add(key.lower())
     return hosts
@@ -124,10 +161,13 @@ def detect_provider_for_host(host: str, explicit_provider: str | None = None) ->
         return "gitlab"
 
     cfg_root = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
-    glab_hosts = _configured_hosts(cfg_root / "glab-cli" / "config.yml", section="hosts")
+    glab_cfg_dir = Path(os.environ["GLAB_CONFIG_DIR"]) if os.environ.get("GLAB_CONFIG_DIR") else cfg_root / "glab-cli"
+    gh_cfg_dir = Path(os.environ["GH_CONFIG_DIR"]) if os.environ.get("GH_CONFIG_DIR") else cfg_root / "gh"
+
+    glab_hosts = _configured_hosts(glab_cfg_dir / "config.yml", section="hosts")
     if lower in glab_hosts:
         return "gitlab"
-    gh_hosts = _configured_hosts(cfg_root / "gh" / "hosts.yml", section=None)
+    gh_hosts = _configured_hosts(gh_cfg_dir / "hosts.yml", section=None)
     if lower in gh_hosts:
         return "github"
 
@@ -141,12 +181,15 @@ def detect_provider_for_host(host: str, explicit_provider: str | None = None) ->
 
 def _strip_git_suffix(path: str) -> str:
     cleaned = path.strip().strip("/")
+    # Strip GitLab /-/... marker anywhere (supports nested subgroups)
+    if "/-/" in cleaned:
+        cleaned = cleaned.split("/-/", 1)[0]
+    # Strip GitHub web suffixes only after the first two segments (owner/repo/...)
+    parts = cleaned.split("/")
+    if len(parts) > 2 and parts[2] in ("tree", "commit", "releases", "tags", "blob"):
+        cleaned = "/".join(parts[:2])
     if cleaned.endswith(".git"):
         cleaned = cleaned[:-4]
-    # Strip GitLab /-/... or GitHub /tree/... suffixes if user pasted a web URL
-    for marker in ("/-/", "/tree/", "/commit/", "/releases/", "/tags/"):
-        if marker in cleaned:
-            cleaned = cleaned.split(marker, 1)[0]
     return cleaned.strip("/")
 
 
@@ -159,7 +202,7 @@ def parse_repo_target(repo: str | None = None, provider: str | None = None) -> R
         parsed = urlparse(raw)
         host = (parsed.hostname or "").strip()
         project_path = _strip_git_suffix(parsed.path)
-        if not host or "/" not in project_path:
+        if not host or host.startswith("-") or "/" not in project_path:
             raise CliError(f"invalid repository URL: {raw}", "usage", "expected https://host/owner/repo", 2)
         detected = detect_provider_for_host(host, provider)
         return RepoTarget(provider=detected, raw=raw, host=host, project_path=project_path)
@@ -174,9 +217,19 @@ def parse_repo_target(repo: str | None = None, provider: str | None = None) -> R
         detected = detect_provider_for_host(host, provider)
         return RepoTarget(provider=detected, raw=raw, host=host, project_path=project_path)
 
-    # 3. Existing local path (or explicitly path-like: `.`, `..`, `./`, `/`, `~`)
+    # 3. Explicit --provider with owner/repo shorthand takes precedence over incidental local dir
+    explicit_local = raw in (".", "..") or raw.startswith(("./", "../", "/", "~"))
+    if provider and not explicit_local and _SHORTHAND_RE.match(raw):
+        cleaned = _strip_git_suffix(raw)
+        prov = provider.strip().lower()
+        if prov not in ("github", "gitlab"):
+            raise CliError(f"unsupported provider: {provider}", "usage", "valid: github|gitlab", 2)
+        host = "github.com" if prov == "github" else "gitlab.com"
+        return RepoTarget(provider=prov, raw=raw, host=host, project_path=cleaned)  # type: ignore[arg-type]
+
+    # 4. Existing local path (or explicitly path-like: `.`, `..`, `./`, `/`, `~`)
     candidate = Path(raw).expanduser()
-    if candidate.exists() or raw in (".", "..") or raw.startswith(("./", "../", "/", "~")):
+    if candidate.exists() or explicit_local:
         if provider:
             raise CliError(
                 "--provider applies only to remote repository URLs",
@@ -187,7 +240,7 @@ def parse_repo_target(repo: str | None = None, provider: str | None = None) -> R
         git_repo = GitRepo(candidate)
         return RepoTarget(provider="local", raw=raw, local_path=git_repo.root)
 
-    # 4. owner/repo shorthand (when not an existing local path)
+    # 5. owner/repo shorthand (when not an existing local path)
     if _SHORTHAND_RE.match(raw):
         cleaned = _strip_git_suffix(raw)
         prov = (provider or "github").strip().lower()
@@ -222,10 +275,14 @@ def _branch_url_from_remote(remote_url: str | None, branch: str) -> str:
 
 
 def _resolve_ref_local(repo: GitRepo, ref: str, remote: str = DEFAULT_REMOTE) -> ResolvedCommit:
+    ref = validate_ref_name(ref)
+    remote = validate_remote_name(remote)
     sha_out = _run_git(repo.root, "rev-parse", "--verify", f"{ref}^{{commit}}", check=False)
     if not sha_out:
         # Try remote-prefixed ref if user passed a branch name not fetched locally
-        sha_out = _run_git(repo.root, "rev-parse", "--verify", f"refs/remotes/{remote}/{ref}^{{commit}}", check=False)
+        sha_out = _run_git(
+            repo.root, "rev-parse", "--verify", f"refs/remotes/{remote}/{ref}^{{commit}}", check=False
+        )
     if not sha_out:
         raise CliError(
             f"ref '{ref}' not found in local repo {repo.root}",
@@ -241,13 +298,15 @@ def _resolve_ref_local(repo: GitRepo, ref: str, remote: str = DEFAULT_REMOTE) ->
         sha=sha,
         subject=lines[0] if len(lines) > 0 else "",
         author=lines[1] if len(lines) > 1 else "",
-        date=lines[2] if len(lines) > 2 else "",
+        date=_to_utc_iso(lines[2]) if len(lines) > 2 else "",
     )
 
 
 def _inspect_branch_local(repo: GitRepo, remote: str, branch: str) -> BranchState:
+    remote = validate_remote_name(remote)
+    branch = validate_branch_name(branch)
     remote_sha: str | None = None
-    ls_out = _run_git(repo.root, "ls-remote", "--heads", remote, f"refs/heads/{branch}", check=False)
+    ls_out = _run_git(repo.root, "ls-remote", "--heads", "--", remote, f"refs/heads/{branch}", check=False)
     if ls_out and ls_out.strip():
         remote_sha = ls_out.strip().splitlines()[0].split()[0]
 
@@ -260,7 +319,7 @@ def _inspect_branch_local(repo: GitRepo, remote: str, branch: str) -> BranchStat
         meta = _run_git(repo.root, "show", "-s", "--format=%s%n%cI", inspect_sha, check=False) or ""
         lines = meta.splitlines()
         subject = lines[0] if len(lines) > 0 else ""
-        date = lines[1] if len(lines) > 1 else ""
+        date = _to_utc_iso(lines[1]) if len(lines) > 1 else ""
 
     return BranchState(
         branch=branch,
@@ -295,7 +354,7 @@ def _list_refs_local(repo: GitRepo, kind: str, limit: int) -> list[dict[str, str
                 continue
             tag, peeled, obj, date, subject = parts[:5]
             sha = peeled or obj
-            rows.append({"kind": "tag", "ref": tag, "sha": sha[:12], "date": date, "subject": subject})
+            rows.append({"kind": "tag", "ref": tag, "sha": sha[:12], "date": _to_utc_iso(date), "subject": subject})
         return rows
 
     out = (
@@ -315,7 +374,14 @@ def _list_refs_local(repo: GitRepo, kind: str, limit: int) -> list[dict[str, str
             continue
         sha, date, author, subject = parts[:4]
         rows.append(
-            {"kind": "commit", "ref": sha[:12], "sha": sha[:12], "date": date, "author": author, "subject": subject}
+            {
+                "kind": "commit",
+                "ref": sha[:12],
+                "sha": sha[:12],
+                "date": _to_utc_iso(date),
+                "author": author,
+                "subject": subject,
+            }
         )
     return rows
 
@@ -336,7 +402,7 @@ def _gh_api_json(target: RepoTarget, endpoint: str, *extra: str, allow_404: bool
     try:
         out = _run_cmd("gh", *_gh_api_args(target, endpoint, *extra), check=True, timeout=30)
     except CliError as exc:
-        if allow_404 and ("404" in str(exc) or "Not Found" in str(exc)):
+        if allow_404 and _is_404_error(exc):
             return None
         raise
     if not out or not out.strip():
@@ -349,7 +415,7 @@ def _gh_api_json(target: RepoTarget, endpoint: str, *extra: str, allow_404: bool
 
 def _resolve_ref_github(target: RepoTarget, ref: str) -> ResolvedCommit:
     encoded = quote(ref, safe="")
-    data = _gh_api_json(target, f"repos/{target.project_path}/commits/{encoded}")
+    data = _gh_api_json(target, f"repos/{target.project_path}/commits/{encoded}", allow_404=True)
     if not isinstance(data, dict) or not data.get("sha"):
         raise CliError(
             f"ref '{ref}' not found on GitHub repo {target.project_path}",
@@ -364,9 +430,13 @@ def _resolve_ref_github(target: RepoTarget, ref: str) -> ResolvedCommit:
     return ResolvedCommit(ref=ref, sha=str(data["sha"]), subject=message, author=str(author), date=str(committer_date))
 
 
-def _inspect_branch_github(target: RepoTarget, branch: str) -> BranchState:
-    data = _gh_api_json(target, f"repos/{target.project_path}/git/ref/heads/{branch}", allow_404=True)
-    url = f"https://{target.host}/{target.project_path}/tree/{branch}"
+def _inspect_branch_github(target: RepoTarget, branch: str, *, verify_repo: bool = False) -> BranchState:
+    br_enc = quote(branch, safe="/")
+    data = _gh_api_json(target, f"repos/{target.project_path}/git/ref/heads/{br_enc}", allow_404=True)
+    url = f"https://{target.host}/{target.project_path}/tree/{br_enc}"
+    if data is None and verify_repo:
+        # Distinguish nonexistent branch from nonexistent/inaccessible repository
+        _gh_api_json(target, f"repos/{target.project_path}", allow_404=False)
     if not isinstance(data, dict):
         return BranchState(branch=branch, exists_remote=False, branch_url=url)
     sha = str((data.get("object") or {}).get("sha") or "") or None
@@ -456,7 +526,7 @@ def _glab_api_json(target: RepoTarget, endpoint: str, *extra: str, allow_404: bo
             env=_glab_env(target),
         )
     except CliError as exc:
-        if allow_404 and ("404" in str(exc) or "Not Found" in str(exc) or "Branch Not Found" in str(exc)):
+        if allow_404 and _is_404_error(exc):
             return None
         raise
     if not out or not out.strip():
@@ -470,7 +540,7 @@ def _glab_api_json(target: RepoTarget, endpoint: str, *extra: str, allow_404: bo
 def _resolve_ref_gitlab(target: RepoTarget, ref: str) -> ResolvedCommit:
     proj = quote(target.project_path, safe="")
     ref_enc = quote(ref, safe="")
-    data = _glab_api_json(target, f"projects/{proj}/repository/commits/{ref_enc}")
+    data = _glab_api_json(target, f"projects/{proj}/repository/commits/{ref_enc}", allow_404=True)
     if not isinstance(data, dict) or not data.get("id"):
         raise CliError(
             f"ref '{ref}' not found on GitLab project {target.project_path}",
@@ -487,11 +557,14 @@ def _resolve_ref_gitlab(target: RepoTarget, ref: str) -> ResolvedCommit:
     )
 
 
-def _inspect_branch_gitlab(target: RepoTarget, branch: str) -> BranchState:
+def _inspect_branch_gitlab(target: RepoTarget, branch: str, *, verify_repo: bool = False) -> BranchState:
     proj = quote(target.project_path, safe="")
     br_enc = quote(branch, safe="")
     data = _glab_api_json(target, f"projects/{proj}/repository/branches/{br_enc}", allow_404=True)
-    url = f"https://{target.host}/{target.project_path}/-/tree/{branch}"
+    url = f"https://{target.host}/{target.project_path}/-/tree/{quote(branch, safe='/')}"
+    if data is None and verify_repo:
+        # Distinguish nonexistent branch from nonexistent/inaccessible project
+        _glab_api_json(target, f"projects/{proj}", allow_404=False)
     if not isinstance(data, dict):
         return BranchState(branch=branch, exists_remote=False, branch_url=url)
     commit = data.get("commit") or {}
@@ -558,15 +631,17 @@ def get_rollback_status(
     provider: str | None = None,
 ) -> dict[str, object]:
     """Read-only inspection of the rollback branch on a local or remote repository."""
+    branch = validate_branch_name(branch)
+    remote = validate_remote_name(remote)
     target = parse_repo_target(repo, provider=provider)
     if target.provider == "local":
         assert target.local_path is not None
         git_repo = GitRepo(target.local_path)
         state = _inspect_branch_local(git_repo, remote, branch)
     elif target.provider == "github":
-        state = _inspect_branch_github(target, branch)
+        state = _inspect_branch_github(target, branch, verify_repo=True)
     else:
-        state = _inspect_branch_gitlab(target, branch)
+        state = _inspect_branch_gitlab(target, branch, verify_repo=True)
 
     return {
         "repo": target.display,
@@ -612,8 +687,12 @@ def plan_rollback(
     force: bool = False,
     checkout: bool = False,
     fetch: bool = True,
+    dry_run: bool = False,
 ) -> tuple[RepoTarget, ResolvedCommit, BranchState, list[str]]:
     """Validate inputs, resolve target commit, inspect existing branch, and build exact action plan."""
+    ref = validate_ref_name(ref)
+    branch = validate_branch_name(branch)
+    remote = validate_remote_name(remote)
     target = parse_repo_target(repo, provider=provider)
 
     if target.provider != "local" and checkout:
@@ -634,7 +713,23 @@ def plan_rollback(
                 "commit or stash your changes first, or omit --checkout to leave working tree untouched",
                 1,
             )
-        if fetch:
+        wt_for_branch = git_repo.worktree_path_for_branch(branch)
+        if wt_for_branch:
+            if Path(wt_for_branch).resolve() != git_repo.root.resolve():
+                raise CliError(
+                    f"'{branch}' is currently checked out in another worktree at {wt_for_branch}",
+                    "error",
+                    "switch that worktree to another branch or remove it before rolling back",
+                    1,
+                )
+            if not checkout:
+                raise CliError(
+                    f"'{branch}' is currently checked out in {git_repo.root}",
+                    "error",
+                    "pass --checkout to update the checked-out branch, or switch to another branch first",
+                    1,
+                )
+        if fetch and not dry_run:
             git_repo.fetch(remote=remote, tags=True)
         resolved = _resolve_ref_local(git_repo, ref, remote=remote)
         state = _inspect_branch_local(git_repo, remote, branch)
@@ -664,9 +759,10 @@ def plan_rollback(
                 "pass --force to force-update it, or --branch <name> to use a different branch",
                 1,
             )
+        br_enc = quote(branch, safe="/")
         if state.exists_remote:
             actions = [
-                f"gh api -X PATCH repos/{target.project_path}/git/refs/heads/{branch} "
+                f"gh api -X PATCH repos/{target.project_path}/git/refs/heads/{br_enc} "
                 f"-f sha={resolved.sha} -F force=true"
             ]
         else:
@@ -717,6 +813,8 @@ def execute_rollback(
     dry_run: bool = False,
 ) -> dict[str, object]:
     """Execute a pre-validated rollback plan (or return dry-run result without mutating)."""
+    branch = validate_branch_name(branch)
+    remote = validate_remote_name(remote)
     if not dry_run:
         if target.provider == "local":
             assert target.local_path is not None
@@ -724,7 +822,7 @@ def execute_rollback(
             if checkout:
                 _run_git(git_repo.root, "checkout", "-B", branch, resolved.sha)
             else:
-                # If branch is currently checked out as HEAD, refuse to reset working tree unless --checkout
+                # Defense-in-depth: refuse to reset working tree if branch is checked out as HEAD
                 if git_repo.current_branch() == branch:
                     raise CliError(
                         f"'{branch}' is currently checked out in {git_repo.root}",
@@ -738,10 +836,11 @@ def execute_rollback(
             else:
                 _run_git(git_repo.root, "push", "-u", remote, branch)
         elif target.provider == "github":
+            br_enc = quote(branch, safe="/")
             if state.exists_remote:
                 _gh_api_json(
                     target,
-                    f"repos/{target.project_path}/git/refs/heads/{branch}",
+                    f"repos/{target.project_path}/git/refs/heads/{br_enc}",
                     "-X",
                     "PATCH",
                     "-f",
@@ -763,18 +862,57 @@ def execute_rollback(
         else:
             proj = quote(target.project_path, safe="")
             br_enc = quote(branch, safe="")
+            deleted = False
             if state.exists_remote:
                 _glab_api_json(target, f"projects/{proj}/repository/branches/{br_enc}", "-X", "DELETE")
-            _glab_api_json(
-                target,
-                f"projects/{proj}/repository/branches",
-                "-X",
-                "POST",
-                "-f",
-                f"branch={branch}",
-                "-f",
-                f"ref={resolved.sha}",
-            )
+                deleted = True
+            try:
+                _glab_api_json(
+                    target,
+                    f"projects/{proj}/repository/branches",
+                    "-X",
+                    "POST",
+                    "-f",
+                    f"branch={branch}",
+                    "-f",
+                    f"ref={resolved.sha}",
+                )
+            except CliError as exc:
+                if deleted and state.remote_sha:
+                    restored = False
+                    try:
+                        _glab_api_json(
+                            target,
+                            f"projects/{proj}/repository/branches",
+                            "-X",
+                            "POST",
+                            "-f",
+                            f"branch={branch}",
+                            "-f",
+                            f"ref={state.remote_sha}",
+                        )
+                        restored = True
+                    except CliError:
+                        pass
+                    note = (
+                        f"restored previous branch at {state.remote_sha[:12]}"
+                        if restored
+                        else (
+                            f"branch '{branch}' is currently deleted "
+                            f"(automatic restore to {state.remote_sha[:12]} also failed)"
+                        )
+                    )
+                    hint = (
+                        f"recreate manually: glab api -X POST projects/{proj}/repository/branches "
+                        f"-f branch={branch} -f ref={state.remote_sha}"
+                    )
+                    raise CliError(
+                        f"failed to recreate GitLab branch '{branch}' after DELETE ({exc}); {note}",
+                        "partial",
+                        hint,
+                        4,
+                    ) from None
+                raise
 
     return {
         "status": "dry_run" if dry_run else "pushed",

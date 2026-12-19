@@ -248,9 +248,162 @@ def test_gitlab_api_force_recreate_and_protected_refusal(monkeypatch):
     # Unprotected branch with --force deletes then recreates
     calls.clear()
     monkeypatch.setattr(rollback, "_run_cmd", make_fake(protected=False))
+    t = rollback.parse_repo_target("https://gitlab.com/group/sub/app")
+    assert t.provider == "gitlab" and t.project_path == "group/sub/app"
     t, r, s, a = rollback.plan_rollback("v1.0.0", repo="https://gitlab.com/group/sub/app", force=True)
     out = rollback.execute_rollback(t, r, s, a, force=True)
     assert out["status"] == "pushed"
     assert out["branch_url"] == "https://gitlab.com/group/sub/app/-/tree/hotfix/rollback"
     methods = [c[1][c[1].index("-X") + 1] for c in calls if "-X" in c[1]]
     assert methods == ["DELETE", "POST"]
+
+
+def test_url_parsing_edge_cases_and_self_hosted_configs(tmp_path: Path, monkeypatch):
+    # ssh:// with custom port
+    t_ssh = rollback.parse_repo_target("ssh://git@gitlab.example.com:2222/group/sub/repo.git")
+    assert t_ssh.provider == "gitlab" and t_ssh.host == "gitlab.example.com" and t_ssh.project_path == "group/sub/repo"
+
+    # Repo literally named 'releases' or 'tags' must not be truncated
+    t_rel = rollback.parse_repo_target("https://github.com/org/releases/tree/main")
+    assert t_rel.provider == "github" and t_rel.project_path == "org/releases"
+    t_tags = rollback.parse_repo_target("https://github.com/org/tags")
+    assert t_tags.provider == "github" and t_tags.project_path == "org/tags"
+
+    # 4-space indented glab config with inline comments + GHE hosts.yml
+    cfg = tmp_path / "xdg"
+    glab_cfg = cfg / "glab-cli" / "config.yml"
+    glab_cfg.parent.mkdir(parents=True)
+    glab_cfg.write_text("hosts: # self-hosted\n    git.fourspace.internal: # corp\n        api_protocol: https\n")
+    gh_cfg = cfg / "gh" / "hosts.yml"
+    gh_cfg.parent.mkdir(parents=True)
+    gh_cfg.write_text("ghe.corp.internal:\n    user: dev\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg))
+    monkeypatch.delenv("GLAB_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("GH_CONFIG_DIR", raising=False)
+
+    assert rollback.parse_repo_target("https://git.fourspace.internal/team/app").provider == "gitlab"
+    assert rollback.parse_repo_target("https://ghe.corp.internal/org/app").provider == "github"
+
+    # Explicit --provider with shorthand beats incidental local directory of same name
+    incidental = tmp_path / "org" / "app"
+    incidental.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    t_short = rollback.parse_repo_target("org/app", provider="gitlab")
+    assert t_short.provider == "gitlab" and t_short.host == "gitlab.com" and t_short.project_path == "org/app"
+
+    # --provider on explicit local path fails with exit 2
+    with pytest.raises(CliError) as exc_prov:
+        rollback.parse_repo_target("./org/app", provider="github")
+    assert exc_prov.value.status == 2
+
+    # --checkout on remote URL fails with exit 2
+    with pytest.raises(CliError) as exc_co:
+        rollback.plan_rollback("v1.0.0", repo="https://github.com/org/app", checkout=True)
+    assert exc_co.value.status == 2
+
+
+def test_argument_injection_rejected(tmp_path: Path):
+    local, _, _, _ = _make_repo_with_origin(tmp_path)
+    for kwargs in (
+        {"ref": "-v", "repo": str(local)},
+        {"ref": "v1.0.0", "repo": str(local), "branch": "-D"},
+        {"ref": "v1.0.0", "repo": str(local), "remote": "--upload-pack=id"},
+    ):
+        with pytest.raises(CliError) as exc:
+            rollback.plan_rollback(**kwargs)  # type: ignore[arg-type]
+        assert exc.value.status == 2
+
+
+def test_local_rollback_checked_out_in_head_and_other_worktree(tmp_path: Path):
+    local, _, sha1, _ = _make_repo_with_origin(tmp_path)
+    # Create hotfix/rollback in a second worktree
+    wt2 = tmp_path / "wt-rollback"
+    _git(local, "worktree", "add", "-b", "hotfix/rollback", str(wt2), sha1)
+
+    # Checked out in another worktree -> fails in plan_rollback (even with --checkout and --dry-run)
+    with pytest.raises(CliError) as exc_other:
+        rollback.plan_rollback("v1.0.0", repo=str(local), checkout=True, dry_run=True)
+    assert "another worktree" in str(exc_other.value).lower()
+
+    _git(local, "worktree", "remove", "--force", str(wt2))
+    _git(local, "checkout", "hotfix/rollback")
+
+    # Checked out as HEAD without --checkout -> fails upfront in plan_rollback (including --dry-run)
+    with pytest.raises(CliError) as exc_head:
+        rollback.plan_rollback("v1.0.0", repo=str(local), checkout=False, dry_run=True)
+    assert "currently checked out" in str(exc_head.value).lower()
+
+    # UTC timestamp format on local refs
+    tags = rollback.list_rollback_refs(str(local), kind="tags", limit=5)
+    assert tags and tags[0]["date"].endswith("Z")
+
+
+def test_remote_404_classification_and_branch_encoding(monkeypatch):
+    # Nonexistent ref -> exit 2 (usage), not exit 1
+    def fake_404(name: str, *args: str, **kwargs):
+        raise CliError("gh failed: HTTP 404 Not Found", "error", "", 1)
+
+    monkeypatch.setattr(rollback, "_run_cmd", fake_404)
+    with pytest.raises(CliError) as exc_ref:
+        rollback.plan_rollback("v9.9.9", repo="https://github.com/ynsr/demo")
+    assert exc_ref.value.status == 2 and exc_ref.value.code == "usage"
+
+    # Error containing '40412' (not HTTP 404) must NOT be swallowed by allow_404
+    def fake_500_with_404_digits(name: str, *args: str, **kwargs):
+        raise CliError("gh failed: HTTP 500 error id 40412", "error", "", 1)
+
+    monkeypatch.setattr(rollback, "_run_cmd", fake_500_with_404_digits)
+    with pytest.raises(CliError) as exc_500:
+        rollback.get_rollback_status("https://github.com/ynsr/demo")
+    assert exc_500.value.status == 1
+
+    # Branch with '+' is URL-encoded in GitHub git/ref path, and repo existence is verified on 404
+    seen: list[str] = []
+
+    def fake_status_gh(name: str, *args: str, **kwargs):
+        endpoint = args[1]
+        seen.append(endpoint)
+        if endpoint == "repos/ynsr/demo/git/ref/heads/hotfix/rollback%2B1":
+            raise CliError("gh failed: HTTP 404 Not Found", "error", "", 1)
+        if endpoint == "repos/ynsr/demo":
+            return json.dumps({"full_name": "ynsr/demo"})
+        raise AssertionError(f"unexpected: {args}")
+
+    monkeypatch.setattr(rollback, "_run_cmd", fake_status_gh)
+    st = rollback.get_rollback_status("https://github.com/ynsr/demo", branch="hotfix/rollback+1")
+    assert st["exists_remote"] is False
+    assert "repos/ynsr/demo" in seen
+
+
+def test_gitlab_force_delete_then_post_failure_recovers_with_exit_4(monkeypatch):
+    post_attempts: list[tuple[str, ...]] = []
+
+    def fake_glab(name: str, *args: str, **kwargs):
+        joined = " ".join(args)
+        if "/repository/commits/v1.0.0" in joined:
+            return json.dumps({"id": "1111111111111111111111111111111111111111", "title": "v1"})
+        if "/repository/branches/hotfix%2Frollback" in joined:
+            if "DELETE" in args:
+                return ""
+            return json.dumps(
+                {
+                    "name": "hotfix/rollback",
+                    "protected": False,
+                    "commit": {"id": "2222222222222222222222222222222222222222", "title": "old"},
+                }
+            )
+        if "/repository/branches" in joined and "POST" in args:
+            post_attempts.append(args)
+            if f"ref={'1111111111111111111111111111111111111111'}" in args:
+                raise CliError("glab failed: HTTP 500 Internal Server Error", "error", "", 1)
+            return json.dumps({"name": "hotfix/rollback"})
+        raise AssertionError(f"unexpected glab call: {args}")
+
+    monkeypatch.setattr(rollback, "_run_cmd", fake_glab)
+    t, r, s, a = rollback.plan_rollback("v1.0.0", repo="https://gitlab.com/group/app", force=True)
+    with pytest.raises(CliError) as exc:
+        rollback.execute_rollback(t, r, s, a, force=True)
+    assert exc.value.status == 4 and exc.value.code == "partial"
+    assert "restored previous branch" in str(exc.value)
+    assert "2222222222222222222222222222222222222222" in exc.value.hint
+    assert len(post_attempts) == 2

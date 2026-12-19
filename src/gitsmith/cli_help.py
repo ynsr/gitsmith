@@ -62,6 +62,7 @@ _DEFAULT_GLOBAL_OPTIONS = frozenset(
         "--help-json",
         "--version",
         "--no-color",
+        "--no-input",
         "-v",
         "--verbose",
         "-q",
@@ -182,7 +183,7 @@ def format_root_full(group: click.Group, ctx: click.Context) -> str:
     out = [
         f"NAME: {prog} — {((group.help or '').splitlines() or [''])[0]}",
         f"USAGE: {prog} [GLOBAL OPTIONS] COMMAND [ARGS]...  "
-        "(global: --version, -h/--help, -hc/--help-compact, --no-color)",
+        "(global: --version, -h/--help, -hc/--help-compact, -v/--verbose, -q/--quiet, --no-input, --no-color)",
     ]
     if workflows:
         out.extend(["", "WORKFLOWS"])

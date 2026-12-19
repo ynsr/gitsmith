@@ -23,7 +23,7 @@ def detect_tool_from_link(link: str) -> str:
     host = parsed.netloc.lower()
     path = parsed.path
 
-    if "/browse/" in path and ("atlassian" in host or re.search(r"/browse/[A-Z]+-\d+", path)):
+    if "/browse/" in path and ("atlassian" in host or re.search(r"/browse/[A-Z][A-Z0-9_]*-\d+", path)):
         return "jira-cli"
     if host.endswith("github.com") and "/issues/" in path:
         return "gh"
@@ -47,7 +47,7 @@ def extract_issue_id(link: str, tool: str) -> str:
     query = parsed.query
 
     if tool == "jira-cli":
-        m = re.search(r"/browse/([A-Z]+-\d+)", path)
+        m = re.search(r"/browse/([A-Z][A-Z0-9_]*-\d+)", path)
         if m:
             return m.group(1)
         raise CliError(f"cannot extract Jira issue key from: {link}", "usage", "", 2)
@@ -88,7 +88,7 @@ def fetch_issue_title(link: str, tool: str) -> str:
         if out and "ERROR" not in out.upper():
             return _parse_glab_title(out)
         parsed = urlparse(link)
-        m = re.match(r"/([^/]+/[^/]+)/-/issues/\d+", parsed.path)
+        m = re.match(r"/(.+?)/-/issues/\d+", parsed.path)
         if m:
             repo_ref = m.group(1)
             issue_id = extract_issue_id(link, tool)
@@ -117,7 +117,7 @@ def _strip_ansi(text: str) -> str:
 def _parse_jira_title(output: str) -> str:
     clean = _strip_ansi(output)
     for line in clean.split("\n"):
-        m = re.match(r"^\s{2}([A-Z]+-\d+)\s{2}(.+)$", line)
+        m = re.match(r"^\s{2}([A-Z][A-Z0-9_]*-\d+)\s{2}(.+)$", line)
         if m:
             return m.group(2).strip()
     return ""

@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from gitsmith import __version__
+from gitsmith import cli as cli_mod
 from gitsmith.cli import app
+from gitsmith.cli_help import _CATALOG, ALLOWED_SAFETY_TAGS
 from gitsmith.completions import install_completion
 
 runner = CliRunner()
@@ -92,6 +96,75 @@ def test_schema_command():
     assert data["name"] == "gitsmith"
     assert "rollback apply" in data["commands"]
     assert "wt start" in data["commands"]
+
+    # Option names must match real CLI flags (never Python parameter names like --as-json / --type-)
+    doctor_opts = {p["option"] for p in data["commands"]["doctor"]}
+    assert "--json" in doctor_opts and "--as-json" not in doctor_opts
+    wt_start_opts = {p["option"] for p in data["commands"]["wt start"]}
+    assert "--type" in wt_start_opts and "--type-" not in wt_start_opts
+    wt_list_opts = {p["option"] for p in data["commands"]["wt list"]}
+    assert "--csv" in wt_list_opts and "--as-csv" not in wt_list_opts
+
+
+def test_group_subcommands_completeness_and_safety_tags():
+    for group in ("rollback", "wt", "completions"):
+        full = runner.invoke(app, [group, "--help"])
+        hj = runner.invoke(app, [group, "--help-json"])
+        assert full.exit_code == 0 and hj.exit_code == 0
+        payload = json.loads(hj.stdout)
+        for sub in payload["subcommands"]:
+            assert f"  {sub['name']} " in full.stdout
+
+    help_meta = _CATALOG["help_meta"]
+    assert isinstance(help_meta, dict)
+    for name, meta in help_meta.items():
+        tags = set(meta.safety)
+        assert tags.issubset(ALLOWED_SAFETY_TAGS), f"invalid safety tags on {name}: {tags}"
+        assert not ({"read-only", "idempotent"}.issubset(tags)), f"mutually exclusive tags on {name}"
+
+
+def test_help_env_override_and_output_precedence(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("GITSMITH_HELP", "compact")
+    res = runner.invoke(app, ["--help"])
+    assert res.exit_code == 0 and "Tip: pass --help (or -h)" in res.stdout
+    monkeypatch.delenv("GITSMITH_HELP", raising=False)
+
+    # Explicit --json must override GITSMITH_OUTPUT=table
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "--allow-empty", "-q", "-m", "init"], cwd=repo, check=True)
+
+    monkeypatch.setenv("GITSMITH_OUTPUT", "table")
+    res_json = runner.invoke(app, ["wt", "list", "--repo", str(repo), "--json", "-q"])
+    assert res_json.exit_code == 0, res_json.output
+    rows = json.loads(res_json.stdout)
+    assert len(rows) == 1
+    assert len(rows[0]["head"]) == 40
+    assert "detached" in rows[0]
+
+    # wt list --csv preserves 2-column git-wt parity
+    monkeypatch.delenv("GITSMITH_OUTPUT", raising=False)
+    res_csv = runner.invoke(app, ["wt", "list", "--repo", str(repo), "--csv"])
+    assert res_csv.exit_code == 0
+    assert res_csv.stdout.splitlines()[0] == "branch,path"
+
+
+def test_confirm_tty_stdout_purity_and_ctrl_c(monkeypatch, capsys):
+    monkeypatch.setattr("builtins.input", lambda: "y")
+    assert cli_mod._confirm_tty("Proceed?") is True
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Proceed?" in captured.err and "[y/N]" in captured.err
+
+    def raise_interrupt():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", raise_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        cli_mod._confirm_tty("Proceed?")
 
 
 def test_completions_show_and_install(tmp_path: Path):

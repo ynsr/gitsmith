@@ -10,7 +10,14 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
-from .git_utils import GitRepo, _parse_issue_id, _run_cmd, _run_git, detect_host_cli
+from .git_utils import (
+    GitRepo,
+    _parse_issue_id,
+    _run_cmd,
+    _run_git,
+    detect_host_cli,
+    validate_branch_name,
+)
 from .link_utils import (
     detect_tool_from_link,
     extract_issue_id,
@@ -78,7 +85,7 @@ def start_task(
     _ = repo.root
 
     if resume:
-        branch_name = resume
+        branch_name = validate_branch_name(resume)
         wt_path = resolve_worktree_dir(repo, branch_name, ephemeral)
         existing = repo.worktree_path_for_branch(branch_name)
         if existing:
@@ -97,7 +104,7 @@ def start_task(
                 1,
             )
         wt_path.parent.mkdir(parents=True, exist_ok=True)
-        _run_git(repo.root, "worktree", "add", str(wt_path), branch_name)
+        _run_git(repo.root, "worktree", "add", "--", str(wt_path), branch_name)
         return {
             "worktree_path": wt_path,
             "branch": branch_name,
@@ -124,6 +131,7 @@ def start_task(
             "provide --branch, --type/--issue/--slug, --link, or --resume",
             2,
         )
+    branch_name = validate_branch_name(branch_name)
 
     if not base:
         detected = repo.default_branch()
@@ -135,10 +143,19 @@ def start_task(
                 2,
             )
         base = detected
+    base = validate_branch_name(base)
 
     if repo.branch_exists(branch_name):
         if force:
-            repo.fetch(f":{branch_name}")
+            active_wt = repo.worktree_path_for_branch(branch_name)
+            if active_wt:
+                raise CliError(
+                    f"branch '{branch_name}' is currently checked out at {active_wt}",
+                    "error",
+                    f"use --resume {branch_name} or clean up the worktree first",
+                    1,
+                )
+            _run_git(repo.root, "branch", "-D", "--", branch_name)
         else:
             raise CliError(
                 f"branch '{branch_name}' already exists locally",
@@ -153,7 +170,7 @@ def start_task(
     wt_path = resolve_worktree_dir(repo, branch_name, ephemeral)
     wt_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        _run_git(repo.root, "worktree", "add", "-b", branch_name, str(wt_path), f"origin/{base}")
+        _run_git(repo.root, "worktree", "add", "-b", branch_name, "--", str(wt_path), f"origin/{base}")
     except CliError:
         if wt_path.exists() and not any(wt_path.iterdir()):
             wt_path.rmdir()
@@ -180,6 +197,7 @@ def cleanup_task(
     confirm: bool | Callable[[str], bool] | None = None,
 ) -> dict:
     """Remove a worktree and optionally delete its branch."""
+    branch = validate_branch_name(branch)
     repo = GitRepo(repo_path)
     _ = repo.root
     actions: list[str] = []
@@ -234,12 +252,12 @@ def cleanup_task(
 
     if delete_branch:
         try:
-            _run_git(repo.root, "branch", "-D", branch)
+            _run_git(repo.root, "branch", "-D", "--", branch)
             actions.append(f"deleted local branch {branch}")
         except CliError:
             pass
         try:
-            _run_git(repo.root, "push", "origin", "--delete", branch)
+            _run_git(repo.root, "push", "origin", "--delete", "--", branch)
             actions.append(f"deleted remote branch origin/{branch}")
         except CliError:
             pass
@@ -267,7 +285,7 @@ def finish_task(
         base = detected
 
     test_results = None if skip_tests else _run_tests(wt)
-    _run_git(wt, "push", "-u", "origin", branch)
+    _run_git(wt, "push", "-u", "--", "origin", branch)
 
     cli = detect_host_cli(repo.root)
     issue_id = _parse_issue_id(branch)

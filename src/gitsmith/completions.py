@@ -81,7 +81,7 @@ def complete_worktree_paths(ctx: Any, incomplete: str) -> list[str]:
     try:
         from .git_utils import GitRepo
 
-        paths = [w.get("path", "") for w in GitRepo(Path.cwd()).worktree_paths() if w.get("path")]
+        paths = [w.get("path", "") for w in GitRepo(Path.cwd()).worktree_paths(timeout=2) if w.get("path")]
         return sorted(p for p in paths if p.startswith(incomplete))
     except Exception:
         return []

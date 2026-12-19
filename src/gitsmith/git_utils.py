@@ -12,6 +12,57 @@ from .output import CliError
 
 GitWtError = CliError
 
+_BAD_REF_CHARS_RE = re.compile(r"[\s\x00-\x1f\x7f~^:?*\[\\]")
+
+
+def validate_remote_name(remote: str) -> str:
+    """Reject empty or option-like git remote names (prevents --upload-pack/--receive-pack injection)."""
+    val = remote.strip()
+    if not val or val.startswith("-") or any(c.isspace() or ord(c) < 32 for c in val):
+        raise CliError(
+            f"invalid remote name: {remote!r}",
+            "usage",
+            "remote names must be non-empty and cannot start with '-' or contain whitespace",
+            2,
+        )
+    return val
+
+
+def validate_branch_name(branch: str) -> str:
+    """Reject option-like or invalid git branch names."""
+    val = branch.strip()
+    if (
+        not val
+        or val.startswith("-")
+        or val.startswith("/")
+        or val.endswith("/")
+        or val.endswith(".lock")
+        or ".." in val
+        or "@{" in val
+        or "//" in val
+        or _BAD_REF_CHARS_RE.search(val)
+    ):
+        raise CliError(
+            f"invalid branch name: {branch!r}",
+            "usage",
+            "branch names cannot start with '-' or contain spaces or invalid git ref characters",
+            2,
+        )
+    return val
+
+
+def validate_ref_name(ref: str) -> str:
+    """Reject empty or option-like git ref/tag/SHA arguments."""
+    val = ref.strip()
+    if not val or val.startswith("-") or any(c.isspace() or ord(c) < 32 for c in val):
+        raise CliError(
+            f"invalid ref: {ref!r}",
+            "usage",
+            "refs cannot be empty, start with '-', or contain whitespace",
+            2,
+        )
+    return val
+
 
 def _run_cmd(
     name: str,
@@ -73,10 +124,17 @@ def _looks_like_network_error(msg: str) -> bool:
             "could not resolve host",
             "connection timed out",
             "connection refused",
+            "connection reset by peer",
             "network is unreachable",
             "tls handshake timeout",
             "i/o timeout",
             "unable to access",
+            "dial tcp",
+            "no such host",
+            "ssh: connect to host",
+            "502 bad gateway",
+            "503 service unavailable",
+            "504 gateway timeout",
         )
     )
 
@@ -190,10 +248,13 @@ class GitRepo:
         return name.lower() in ("main", "master", "develop", "staging", "production")
 
     def fetch(self, ref: str | None = None, *, remote: str = "origin", tags: bool = False) -> None:
-        args = ["fetch", remote]
+        validate_remote_name(remote)
+        args = ["fetch"]
         if tags:
             args.append("--tags")
+        args.append(remote)
         if ref:
+            validate_ref_name(ref)
             args.append(ref)
         _run_git(self._path, *args)
 
@@ -210,9 +271,9 @@ class GitRepo:
                 return current_path
         return None
 
-    def worktree_paths(self) -> list[dict]:
+    def worktree_paths(self, *, timeout: int = 120) -> list[dict]:
         """List all worktrees with metadata."""
-        out = _run_git(self._path, "worktree", "list", "--porcelain", check=False)
+        out = _run_git(self._path, "worktree", "list", "--porcelain", check=False, timeout=timeout)
         if not out:
             return []
         result: list[dict] = []

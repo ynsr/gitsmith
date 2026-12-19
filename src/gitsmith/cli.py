@@ -107,6 +107,21 @@ def _set_no_color(value: bool) -> None:
         os.environ["NO_COLOR"] = "1"
 
 
+def _set_verbose(value: bool) -> None:
+    if value:
+        os.environ["GITSMITH_VERBOSE"] = "1"
+
+
+def _set_quiet(value: bool) -> None:
+    if value:
+        os.environ["GITSMITH_QUIET"] = "1"
+
+
+def _set_no_input(value: bool) -> None:
+    if value:
+        os.environ["GITSMITH_NO_INPUT"] = "1"
+
+
 def _print_version(value: bool) -> None:
     if value:
         print(f"{PROG} {__version__}")
@@ -114,24 +129,22 @@ def _print_version(value: bool) -> None:
 
 
 def _is_interactive() -> bool:
-    """True only when stdin+stderr are TTYs and neither --no-input nor CI is set."""
+    """True only when stdin, stdout, and stderr are TTYs and neither --no-input nor CI is set."""
     if os.environ.get("GITSMITH_NO_INPUT") or os.environ.get("CI"):
         return False
-    return sys.stdin.isatty() and sys.stderr.isatty()
+    return sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty()
 
 
 def _stdin_isatty() -> bool:
-    if os.environ.get("GITSMITH_NO_INPUT") or os.environ.get("CI"):
-        return False
-    return sys.stdin.isatty()
+    return _is_interactive()
 
 
 def _confirm_tty(prompt: str) -> bool:
     """Ask a yes/no confirmation on stderr (never pollutes stdout)."""
-    print(prompt, file=sys.stderr)
+    print(f"{prompt}\n[y/N] ", end="", file=sys.stderr, flush=True)
     try:
-        answer = input("[y/N] ")
-    except (EOFError, KeyboardInterrupt):
+        answer = input()
+    except EOFError:
         print(file=sys.stderr)
         return False
     return answer.strip().lower() in ("y", "yes")
@@ -199,9 +212,9 @@ def _interactive_select_worktree(repo_path: Path | None = None, *, hint: str = "
     print("\nAvailable worktrees:", file=sys.stderr)
     for i, wt in enumerate(choices, 1):
         print(f"  {i:3}. {wt['branch']:45s} {wt['path']}", file=sys.stderr)
-    print(file=sys.stderr)
+    print("\nSelect worktree (number or branch name): ", end="", file=sys.stderr, flush=True)
     try:
-        choice = input("Select worktree (number or branch name): ").strip()
+        choice = input().strip()
     except (EOFError, KeyboardInterrupt):
         raise CliError("aborted", "aborted", "", 130) from None
 
@@ -220,13 +233,15 @@ def _interactive_select_worktree(repo_path: Path | None = None, *, hint: str = "
 
 
 def _resolve_output_fmt(output: str | None, as_json: bool, as_csv: bool = False) -> str | None:
+    """Precedence: --output > --json/--csv > GITSMITH_OUTPUT > audience default."""
     if output:
         return output
     if as_json:
         return "json"
     if as_csv:
         return "csv"
-    return None
+    env_out = os.environ.get("GITSMITH_OUTPUT", "").strip().lower()
+    return env_out or None
 
 
 def _emit_record(data: dict, fmt: str | None, *, summary_lines: list[str] | None = None) -> None:
@@ -241,15 +256,31 @@ def _emit_record(data: dict, fmt: str | None, *, summary_lines: list[str] | None
     if summary_lines is not None:
         for line in summary_lines:
             print(line)
+        if os.environ.get("GITSMITH_VERBOSE"):
+            for key, value in data.items():
+                if key not in ("message", "cd_command") and value not in (None, ""):
+                    print(f"  {key}: {value}", file=sys.stderr)
         return
     emit([data], "table")
 
 
-Output = Annotated[str | None, typer.Option("--output", "-o", help="table|json|csv|tsv", envvar="GITSMITH_OUTPUT")]
+Output = Annotated[str | None, typer.Option("--output", "-o", help="table|json|csv|tsv")]
 Json = Annotated[bool, typer.Option("--json", help="alias for --output json")]
 Csv = Annotated[bool, typer.Option("--csv", help="alias for --output csv")]
 Fields = Annotated[str | None, typer.Option("--fields", help="comma-separated output columns")]
 Limit = Annotated[int, typer.Option(min=1, help="max rows to return")]
+Verbose = Annotated[
+    bool,
+    typer.Option("--verbose", "-v", callback=_set_verbose, is_eager=True, help="log details to stderr"),
+]
+Quiet = Annotated[
+    bool,
+    typer.Option("--quiet", "-q", callback=_set_quiet, is_eager=True, help="shorter errors: no hints"),
+]
+NoInput = Annotated[
+    bool,
+    typer.Option("--no-input", callback=_set_no_input, is_eager=True, help="never prompt; fail instead"),
+]
 NoColor = Annotated[
     bool,
     typer.Option(
@@ -263,20 +294,12 @@ def _globals(
     version: Annotated[
         bool, typer.Option("--version", callback=_print_version, is_eager=True, help="print version and exit")
     ] = False,
-    verbose: Annotated[
-        bool, typer.Option("--verbose", "-v", help="log details to stderr", envvar="GITSMITH_VERBOSE")
-    ] = False,
-    quiet: Annotated[
-        bool, typer.Option("--quiet", "-q", help="shorter errors: no hints", envvar="GITSMITH_QUIET")
-    ] = False,
-    no_input: Annotated[
-        bool, typer.Option("--no-input", help="never prompt; fail instead", envvar="GITSMITH_NO_INPUT")
-    ] = False,
+    verbose: Verbose = False,
+    quiet: Quiet = False,
+    no_input: NoInput = False,
     no_color: NoColor = False,
 ) -> None:
-    for flag, var in ((verbose, "GITSMITH_VERBOSE"), (quiet, "GITSMITH_QUIET"), (no_input, "GITSMITH_NO_INPUT")):
-        if flag:
-            os.environ[var] = "1"
+    pass
 
 
 # ── rollback group ───────────────────────────────────────────────────────
@@ -328,6 +351,9 @@ def rollback_apply(
     ] = False,
     output: Output = None,
     as_json: Json = False,
+    verbose: Verbose = False,
+    quiet: Quiet = False,
+    no_input: NoInput = False,
     no_color: NoColor = False,
 ) -> None:
     """Point the rollback branch (default: hotfix/rollback) at a prior tag or commit and push upstream."""
@@ -355,10 +381,11 @@ def rollback_apply(
         force=force,
         checkout=checkout,
         fetch=not no_fetch,
+        dry_run=dry_run,
     )
 
     if not dry_run and not yes:
-        if not _stdin_isatty():
+        if not _is_interactive():
             raise CliError(
                 "confirmation required to push rollback branch in non-interactive mode",
                 "usage",
@@ -430,6 +457,9 @@ def rollback_status(
     fields: Fields = None,
     output: Output = None,
     as_json: Json = False,
+    verbose: Verbose = False,
+    quiet: Quiet = False,
+    no_input: NoInput = False,
     no_color: NoColor = False,
 ) -> None:
     """Inspect current rollback branch state on a local or remote repository."""
@@ -465,6 +495,9 @@ def rollback_refs(
     fields: Fields = None,
     output: Output = None,
     as_json: Json = False,
+    verbose: Verbose = False,
+    quiet: Quiet = False,
+    no_input: NoInput = False,
     no_color: NoColor = False,
 ) -> None:
     """List recent tags or commits that can be targeted for a rollback."""
@@ -510,6 +543,9 @@ def wt_start(
     force: Annotated[bool, typer.Option("--force", help="Re-create the branch if it already exists locally.")] = False,
     output: Output = None,
     as_json: Json = False,
+    verbose: Verbose = False,
+    quiet: Quiet = False,
+    no_input: NoInput = False,
     no_color: NoColor = False,
 ) -> None:
     """Create or resume a git worktree for a task."""
@@ -560,11 +596,16 @@ def wt_finish(
     base: Annotated[str | None, typer.Option("--base", help="PR target branch (default: repo default).")] = None,
     title: Annotated[str | None, typer.Option("--title", help="PR/MR title (default: derived from branch).")] = None,
     skip_tests: Annotated[bool, typer.Option("--skip-tests", help="Skip the auto-detected test run.")] = False,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip confirmation prompts.")] = False,
     output: Output = None,
     as_json: Json = False,
+    verbose: Verbose = False,
+    quiet: Quiet = False,
+    no_input: NoInput = False,
     no_color: NoColor = False,
 ) -> None:
     """Run tests, push the worktree branch, and open a draft PR/MR."""
+    _ = yes
     wt_path = worktree
     if wt_path is None:
         selected = _interactive_select_worktree(None, hint="--worktree <path>")
@@ -595,6 +636,9 @@ def wt_cleanup(
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip confirmation prompts.")] = False,
     output: Output = None,
     as_json: Json = False,
+    verbose: Verbose = False,
+    quiet: Quiet = False,
+    no_input: NoInput = False,
     no_color: NoColor = False,
 ) -> None:
     """Remove a worktree and optionally delete its local and remote branch."""
@@ -605,7 +649,7 @@ def wt_cleanup(
 
     if force or yes:
         confirmed: bool | Callable[[str], bool] | None = True
-    elif _stdin_isatty():
+    elif _is_interactive():
         confirmed = _confirm_tty
     else:
         confirmed = None
@@ -632,10 +676,20 @@ def wt_list(
     output: Output = None,
     as_json: Json = False,
     as_csv: Csv = False,
+    verbose: Verbose = False,
+    quiet: Quiet = False,
+    no_input: NoInput = False,
     no_color: NoColor = False,
 ) -> None:
     """List worktrees for a repository."""
     worktrees = GitRepo(repo).worktree_paths()
+    if limit:
+        worktrees = worktrees[:limit]
+    fmt = _resolve_output_fmt(output, as_json, as_csv)
+    chosen = [f.strip() for f in fields.split(",") if f.strip()] if fields else None
+    if fmt == "json":
+        emit(worktrees, "json", chosen)
+        return
     rows = [
         {
             "branch": wt.get("branch") or "(detached)",
@@ -645,10 +699,8 @@ def wt_list(
         }
         for wt in worktrees
     ]
-    if limit:
-        rows = rows[:limit]
-    fmt = _resolve_output_fmt(output, as_json, as_csv)
-    chosen = [f.strip() for f in fields.split(",") if f.strip()] if fields else None
+    if fmt == "csv" and not chosen:
+        chosen = ["branch", "path"]
     emit(rows, fmt, chosen)
 
 
@@ -670,6 +722,9 @@ def completions_install(
     shell: Annotated[Shell | None, typer.Argument(help="bash | zsh | fish (omit to detect from $SHELL).")] = None,
     dest: Annotated[Path | None, typer.Option("--dest", help="Override target completion file path.")] = None,
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip confirmation prompt.")] = False,
+    verbose: Verbose = False,
+    quiet: Quiet = False,
+    no_input: NoInput = False,
     no_color: NoColor = False,
 ) -> None:
     """Install completion by dropping a script into your shell's autoload directory."""
@@ -682,7 +737,7 @@ def completions_install(
             2,
         )
     target = Path(dest).expanduser() if dest else _completions.completion_drop_path(resolved)
-    if _stdin_isatty() and not yes:
+    if _is_interactive() and not yes:
         if not _confirm_tty(f"Write {PROG} completion for {resolved} to {target}?"):
             raise CliError("aborted — completion not installed", "aborted", "", 1)
     path, changed = _completions.install_completion(resolved, dest=dest)
@@ -697,6 +752,9 @@ def completions_install(
 @app.command("doctor")
 def doctor_cmd(
     as_json: Annotated[bool, typer.Option("--json", help="single-line status dict (cli-hub contract)")] = False,
+    verbose: Verbose = False,
+    quiet: Quiet = False,
+    no_input: NoInput = False,
     no_color: NoColor = False,
 ) -> None:
     """Self-check: prints 'status: ok|missing' (exit 0|1); stale is never emitted."""
@@ -704,22 +762,34 @@ def doctor_cmd(
 
 
 @app.command("schema")
-def schema_cmd(no_color: NoColor = False) -> None:
+def schema_cmd(
+    verbose: Verbose = False,
+    quiet: Quiet = False,
+    no_input: NoInput = False,
+    no_color: NoColor = False,
+) -> None:
     """Dump machine-readable CLI command & parameter schema JSON (agent introspection)."""
     import typer.main
 
     root = typer.main.get_command(app)
     commands: dict = {}
 
+    def _param_option_name(p: object) -> str:
+        if getattr(p, "param_type_name", "") != "option":
+            return str(getattr(p, "name", ""))
+        opts = list(getattr(p, "opts", ()))
+        for opt in opts:
+            if str(opt).startswith("--"):
+                return str(opt)
+        return str(opts[0]) if opts else f"--{str(getattr(p, 'name', '')).replace('_', '-')}"
+
     def walk(prefix: str, cmd: object) -> None:
         subs = getattr(cmd, "commands", None)
         if subs is None:
-            params = getattr(cmd, "params", [])
+            params = [p for p in getattr(cmd, "params", []) if not getattr(p, "hidden", False)]
             commands[prefix] = [
                 {
-                    "option": (
-                        f"--{p.name.replace('_', '-')}" if getattr(p, "param_type_name", "") == "option" else p.name
-                    ),
+                    "option": _param_option_name(p),
                     "type": getattr(getattr(p, "type", None), "name", "string"),
                     "required": bool(getattr(p, "required", False)),
                     "help": getattr(p, "help", "") or "",
@@ -826,6 +896,7 @@ register_help_catalog(
                 "Rollback summary or JSON/CSV/TSV record "
                 "{status, provider, repo, branch, target_sha, previous_sha, branch_url, actions}"
             ),
+            env_vars="GITSMITH_OUTPUT",
             examples=(
                 "gitsmith rollback apply v1.4.2 --dry-run",
                 "gitsmith rollback apply v1.4.2 --repo https://github.com/org/app --force --yes --json",
@@ -839,6 +910,7 @@ register_help_catalog(
                 "Single record {repo, provider, branch, exists_remote, remote_sha, "
                 "protected, commit_subject, branch_url}"
             ),
+            env_vars="GITSMITH_OUTPUT",
             examples=(
                 "gitsmith rollback status --json",
                 "gitsmith rollback status --repo https://gitlab.com/group/app",
@@ -849,6 +921,7 @@ register_help_catalog(
             safety=("read-only",),
             key_flags="--repo/-r, --kind tags|commits, --limit, --provider, --fields, --output/-o, --json",
             output_shape="Rows {kind, ref, sha, date, subject} (commits also include author)",
+            env_vars="GITSMITH_OUTPUT",
             examples=(
                 "gitsmith rollback refs --kind tags --limit 10",
                 "gitsmith rollback refs --repo owner/repo --kind commits --json",
@@ -862,6 +935,7 @@ register_help_catalog(
             key_flags="--base, --repo, --ephemeral, --resume, --on-dirty, --force, --output/-o, --json",
             constraints="Dirty base branch requires --on-dirty <stash|commit|push|ignore>.",
             output_shape="Record {message, worktree_path, cd_command, branch, base, action}",
+            env_vars="GITSMITH_OUTPUT",
             examples=(
                 "gitsmith wt start --type feat --issue 42 --slug add-login",
                 "gitsmith wt start --resume feat/42--add-login",
@@ -870,9 +944,10 @@ register_help_catalog(
         "wt finish": HelpMeta(
             summary="Run auto-detected tests, push the worktree branch, and open a draft PR/MR via gh/glab.",
             safety=("mutates-remote",),
-            key_flags="--worktree, --base, --title, --skip-tests, --output/-o, --json",
+            key_flags="--worktree, --base, --title, --skip-tests, --yes/-y, --output/-o, --json",
             constraints="Non-TTY requires --worktree <path>.",
             output_shape="Record {message, branch, pr_url, tests_ran}",
+            env_vars="GITSMITH_OUTPUT",
             examples=("gitsmith wt finish --worktree ~/dev/worktrees/app/feat/42--add-login --skip-tests",),
         ),
         "wt cleanup": HelpMeta(
@@ -881,13 +956,15 @@ register_help_catalog(
             key_flags="--branch, --repo, --force, --delete-branch, --dry-run, --yes/-y, --output/-o, --json",
             constraints="Refuses removing worktree with an open PR/MR unless --force or --yes is passed.",
             output_shape="Record {message, branch, actions, dry_run}",
+            env_vars="GITSMITH_OUTPUT",
             examples=("gitsmith wt cleanup --branch feat/42--add-login --delete-branch --dry-run",),
         ),
         "wt list": HelpMeta(
             summary="List worktrees for a git repository.",
             safety=("read-only",),
             key_flags="--repo, --fields, --limit, --output/-o, --json, --csv",
-            output_shape="Rows {branch, path, head, bare}",
+            output_shape="Rows {branch, path, head, bare} (JSON includes full head SHA + detached)",
+            env_vars="GITSMITH_OUTPUT",
             examples=("gitsmith wt list", "gitsmith wt list --output json"),
         ),
         # completions leaves
