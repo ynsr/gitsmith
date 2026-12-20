@@ -71,6 +71,7 @@ def _run_cmd(
     check: bool = True,
     timeout: int = 120,
     env: dict[str, str] | None = None,
+    input_text: str | None = None,
 ) -> str | None:
     """Run an external command and return stdout, or None when check=False and it fails."""
     run_env = None
@@ -83,6 +84,7 @@ def _run_cmd(
             cwd=str(cwd) if cwd else None,
             capture_output=True,
             text=True,
+            input=input_text,
             timeout=timeout,
             env=run_env,
         )

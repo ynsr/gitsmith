@@ -18,13 +18,15 @@ pytestmark = pytest.mark.skipif(not BIN.is_file(), reason=".venv/bin/gitsmith mi
 def _init_sample_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "sample-repo"
     repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "init", "-q", "-b", "develop"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
     (repo / "README.md").write_text("hello\n", encoding="utf-8")
     subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "initial commit"], cwd=repo, check=True)
     subprocess.run(["git", "tag", "v1.0.0"], cwd=repo, check=True)
+    subprocess.run(["git", "branch", "master"], cwd=repo, check=True)
+    subprocess.run(["git", "remote", "add", "origin", "https://gitlab.com/org/sample-repo.git"], cwd=repo, check=True)
     return repo
 
 
@@ -94,18 +96,17 @@ def test_stdout_purity_and_output_matrix(tmp_path: Path):
 def test_rollback_apply_dry_run_and_non_tty_gate(tmp_path: Path):
     repo = _init_sample_repo(tmp_path)
     # Missing --yes in non-TTY fails fast with exit 2
-    no_yes = run("rollback", "apply", "v1.0.0", "--repo", str(repo), "--no-fetch", tmp_path=tmp_path)
+    no_yes = run("rollback", "apply", "v1.0.0", "--repo", str(repo), tmp_path=tmp_path)
     assert no_yes.returncode == 2
     assert json.loads(no_yes.stderr)["error"]["code"] == "usage"
 
-    # --dry-run succeeds without --yes and prints plan
-    dry = run(
-        "rollback", "apply", "v1.0.0", "--repo", str(repo), "--no-fetch", "--dry-run", "--json", tmp_path=tmp_path
-    )
-    assert dry.returncode == 0
+    # --dry-run succeeds without --yes and prints pipeline plan
+    dry = run("rollback", "apply", "v1.0.0", "--repo", str(repo), "--dry-run", "--json", tmp_path=tmp_path)
+    assert dry.returncode == 0, dry.stderr
     payload = json.loads(dry.stdout)
     assert payload["dry_run"] is True
-    assert payload["branch"] == "hotfix/rollback"
+    assert payload["release_branch"] == "master"
+    assert payload["var_name"] == "ROLLBACK_VERSION"
     assert payload["actions"]
 
 
@@ -142,27 +143,3 @@ def test_json_output_signals_drive_envelope_on_tty_stderr(tmp_path: Path):
         os.close(slave)
     assert proc.returncode == 2
     assert "error[usage]:" in err and '"error"' not in err
-
-
-def test_rollback_apply_partial_ci_failure_subprocess_envelope(tmp_path: Path):
-    """Partial CI failure via main() emits JSON record on stdout, JSON error envelope on stderr, and exits 4."""
-    bare = tmp_path / "origin.git"
-    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
-
-    local = tmp_path / "app"
-    subprocess.run(["git", "clone", "-q", str(bare), str(local)], check=True)
-    subprocess.run(["git", "config", "user.name", "Test"], cwd=local, check=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=local, check=True)
-    subprocess.run(["git", "commit", "--allow-empty", "-q", "-m", "release v1.0.0\n\n[skip ci]"], cwd=local, check=True)
-    subprocess.run(["git", "tag", "v1.0.0"], cwd=local, check=True)
-    subprocess.run(["git", "push", "-q", "-u", "origin", "HEAD"], cwd=local, check=True)
-
-    proc = run("rollback", "apply", "v1.0.0", "--repo", str(local), "--no-fetch", "--yes", "--json", tmp_path=tmp_path)
-    assert proc.returncode == 4, proc.stderr
-    payload = json.loads(proc.stdout)
-    assert payload["status"] == "partial"
-    assert payload["branch_pushed"] is True
-    assert payload["ci_skip_reason"] == "[skip ci]"
-    err_env = json.loads(proc.stderr)
-    assert err_env["error"]["code"] == "partial"
-    assert err_env["error"]["message"] and err_env["error"]["hint"]

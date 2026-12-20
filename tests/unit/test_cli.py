@@ -15,6 +15,7 @@ from gitsmith import cli as cli_mod
 from gitsmith.cli import app
 from gitsmith.cli_help import _CATALOG, ALLOWED_SAFETY_TAGS
 from gitsmith.completions import install_completion
+from gitsmith.output import CliError
 
 runner = CliRunner()
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -181,24 +182,35 @@ def test_completions_show_and_install(tmp_path: Path):
     assert path2 == target and changed2 is False
 
 
-def test_rollback_apply_partial_ci_failure_exits_4_with_valid_json(tmp_path: Path):
-    """When CI trigger fails after a successful push, exit 4 and emit valid JSON on stdout."""
-    bare = tmp_path / "origin.git"
-    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+def test_rollback_apply_dry_run_via_cli_runner(tmp_path: Path):
+    """Rollback apply --dry-run emits valid JSON plan with detected release branch and payload."""
+    repo = tmp_path / "app"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "develop"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "--allow-empty", "-q", "-m", "release v1.0.0"], cwd=repo, check=True)
+    subprocess.run(["git", "tag", "v1.0.0"], cwd=repo, check=True)
+    subprocess.run(["git", "branch", "master"], cwd=repo, check=True)
+    subprocess.run(["git", "remote", "add", "origin", "https://gitlab.com/org/app.git"], cwd=repo, check=True)
 
-    local = tmp_path / "app"
-    subprocess.run(["git", "clone", "-q", str(bare), str(local)], check=True)
-    subprocess.run(["git", "config", "user.name", "Tester"], cwd=local, check=True)
-    subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=local, check=True)
-    subprocess.run(["git", "commit", "--allow-empty", "-q", "-m", "release v1.0.0\n\n[skip ci]"], cwd=local, check=True)
-    subprocess.run(["git", "tag", "v1.0.0"], cwd=local, check=True)
-    subprocess.run(["git", "push", "-q", "-u", "origin", "HEAD"], cwd=local, check=True)
-
-    res = runner.invoke(app, ["rollback", "apply", "v1.0.0", "--repo", str(local), "--no-fetch", "--yes", "--json"])
-    assert res.exit_code == 4, res.output
+    res = runner.invoke(app, ["rollback", "apply", "v1.0.0", "--repo", str(repo), "--dry-run", "--json"])
+    assert res.exit_code == 0, res.output
     payload = json.loads(res.stdout)
-    assert payload["status"] == "partial"
-    assert payload["branch_pushed"] is True
-    assert payload["ci_skip_reason"] == "[skip ci]"
-    assert payload["ci_triggered"] is False
-    assert payload["ci_error"]
+    assert payload["status"] == "dry_run"
+    assert payload["release_branch"] == "master"
+    assert payload["var_name"] == "ROLLBACK_VERSION"
+    assert payload["payload"] == {"ref": "master", "variables": [{"key": "ROLLBACK_VERSION", "value": "v1.0.0"}]}
+    assert payload["dry_run"] is True
+    assert "branch_pushed" not in payload
+    assert payload["provider"] == "gitlab"
+
+    # CSV output serializes dict payload as compact JSON (not Python repr)
+    csv_res = runner.invoke(app, ["rollback", "apply", "v1.0.0", "--repo", str(repo), "--dry-run", "-o", "csv"])
+    assert csv_res.exit_code == 0, csv_res.output
+    assert '""ref"":""master""' in csv_res.stdout
+
+    # --raw without <ref> raises usage CliError (exit 2 via main())
+    raw_missing = runner.invoke(app, ["rollback", "apply", "--raw", "--repo", str(repo), "--yes"])
+    assert isinstance(raw_missing.exception, CliError)
+    assert raw_missing.exception.status == 2

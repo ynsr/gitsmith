@@ -30,11 +30,11 @@ from .git_utils import GitRepo
 from .output import CliError, emit, fail
 from .rollback import (
     DEFAULT_REMOTE,
-    DEFAULT_ROLLBACK_BRANCH,
-    execute_rollback,
+    DEFAULT_ROLLBACK_VAR,
+    execute_rollback_pipeline,
     get_rollback_status,
     list_rollback_refs,
-    plan_rollback_full,
+    plan_rollback_pipeline,
 )
 from .worktree import cleanup_task, finish_task, start_task
 
@@ -65,12 +65,6 @@ class ProviderOpt(StrEnum):
     gitlab = "gitlab"
 
 
-class CiModeOpt(StrEnum):
-    auto = "auto"
-    always = "always"
-    never = "never"
-
-
 app = typer.Typer(
     name=PROG,
     cls=RichHelpGroup,
@@ -79,8 +73,8 @@ app = typer.Typer(
     pretty_exceptions_enable=False,
     context_settings={"help_option_names": ["-h", "--help"]},
     help=(
-        "Unified git toolkit: worktree task isolation (`wt`) and release rollbacks (`rollback`).\n\n"
-        "Exit codes: 0 success, 1 error, 2 usage, 3 network, 4 partial."
+        "Unified git toolkit: worktree task isolation (`wt`) and branchless release rollbacks (`rollback`).\n\n"
+        "Exit codes: 0 success, 1 error, 2 usage, 3 network."
     ),
 )
 
@@ -94,7 +88,7 @@ rollback_app = typer.Typer(
     cls=RichHelpGroup,
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
-    help="Roll back a released app by pointing a rollback branch (default: hotfix/rollback) at a prior tag or commit.",
+    help="Trigger and inspect branchless release rollback pipelines via CI variables.",
 )
 completions_app = typer.Typer(
     cls=RichHelpGroup,
@@ -164,13 +158,11 @@ def _pick_rollback_ref_tty(repo: str | None, provider: str | None) -> str:
     for item in tags:
         subj = f" — {item['subject']}" if item.get("subject") else ""
         dt = f" ({str(item['date'])[:10]})" if item.get("date") else ""
-        skip = " [skip ci]" if item.get("skip_ci") else ""
-        choices.append((f"[tag]    {item['ref']}  {item['sha']}{dt}{skip}{subj}", str(item["ref"])))
+        choices.append((f"[tag]    {item['ref']}  {item['sha']}{dt}{subj}", str(item["ref"])))
     for item in commits:
         subj = f" — {item['subject']}" if item.get("subject") else ""
         dt = f" ({str(item['date'])[:10]})" if item.get("date") else ""
-        skip = " [skip ci]" if item.get("skip_ci") else ""
-        choices.append((f"[commit] {item['sha']}{dt}{skip}{subj}", str(item["sha"])))
+        choices.append((f"[commit] {item['sha']}{dt}{subj}", str(item["sha"])))
 
     if not choices:
         raise CliError(
@@ -258,7 +250,14 @@ def _emit_record(data: dict, fmt: str | None, *, summary_lines: list[str] | None
         print(json.dumps(data, indent=2, default=str))
         return
     if fmt in ("csv", "tsv", "table"):
-        flat = {k: ("; ".join(str(x) for x in v) if isinstance(v, list) else v) for k, v in data.items()}
+        flat = {
+            k: (
+                "; ".join(str(x) for x in v)
+                if isinstance(v, list)
+                else (json.dumps(v, separators=(",", ":")) if isinstance(v, dict) else v)
+            )
+            for k, v in data.items()
+        }
         emit([flat], fmt)
         return
     if summary_lines is not None:
@@ -317,16 +316,20 @@ def _globals(
 def rollback_apply(
     ref: Annotated[
         str | None,
-        typer.Argument(help="Target tag or commit SHA (omit on a TTY to pick interactively)."),
+        typer.Argument(help="Target version, git tag, commit SHA, or --raw image tag (omit on a TTY to pick)."),
     ] = None,
     repo: Annotated[
         str | None,
         typer.Option("--repo", "-r", help="Local repo path (default: .) or GitHub/GitLab URL / owner/repo."),
     ] = None,
     branch: Annotated[
+        str | None,
+        typer.Option("--branch", "-b", help="Release branch to run pipeline on (default: auto-detect master/main)."),
+    ] = None,
+    var: Annotated[
         str,
-        typer.Option("--branch", "-b", help="Rollback branch name to create/update."),
-    ] = DEFAULT_ROLLBACK_BRANCH,
+        typer.Option("--var", help="CI pipeline variable / workflow input name."),
+    ] = DEFAULT_ROLLBACK_VAR,
     remote: Annotated[
         str,
         typer.Option("--remote", help="Upstream remote name for local repos."),
@@ -335,38 +338,21 @@ def rollback_apply(
         ProviderOpt | None,
         typer.Option("--provider", help="Override remote host provider (github|gitlab) for custom domains."),
     ] = None,
-    force: Annotated[
-        bool,
-        typer.Option("--force", "-f", help="Overwrite/recreate the rollback branch if it already exists on remote."),
-    ] = False,
-    checkout: Annotated[
-        bool,
-        typer.Option(
-            "--checkout", help="Local repos only: switch working tree to the rollback branch (fails if dirty)."
-        ),
-    ] = False,
-    no_fetch: Annotated[
-        bool,
-        typer.Option("--no-fetch", help="Local repos only: skip `git fetch` before resolving ref."),
-    ] = False,
-    ci: Annotated[
-        CiModeOpt,
-        typer.Option(
-            "--ci",
-            help="Explicit CI trigger after push: auto (skip-CI or same-SHA), always, or never.",
-        ),
-    ] = CiModeOpt.auto,
     workflow: Annotated[
         list[str] | None,
         typer.Option(
             "--workflow",
             "-w",
-            help="GitHub only (repeatable): workflow file name or ID to dispatch when triggering CI.",
+            help="GitHub only (repeatable): workflow file name or ID to dispatch.",
         ),
     ] = None,
+    raw: Annotated[
+        bool,
+        typer.Option("--raw", help="Pass <ref> directly as an explicit image tag without git ref lookup."),
+    ] = False,
     dry_run: Annotated[
         bool,
-        typer.Option("--dry-run", help="Print the exact rollback plan and git/API commands without mutating."),
+        typer.Option("--dry-run", help="Print the exact rollback pipeline API call and payload without triggering."),
     ] = False,
     yes: Annotated[
         bool,
@@ -379,114 +365,87 @@ def rollback_apply(
     no_input: NoInput = False,
     no_color: NoColor = False,
 ) -> None:
-    """Point the rollback branch (default: hotfix/rollback) at a prior tag or commit and push upstream."""
+    """Trigger a branchless rollback pipeline on the release branch via CI variable."""
     prov_str = provider.value if provider else None
     fmt = _resolve_output_fmt(output, as_json)
 
     target_ref = ref
     if not target_ref:
+        if raw:
+            raise CliError(
+                "missing target image tag for --raw",
+                "usage",
+                "pass an explicit image tag with --raw (e.g. `gitsmith rollback apply 3.2.229-4e05ccb4 --raw --yes`)",
+                2,
+            )
         if _is_interactive():
             target_ref = _pick_rollback_ref_tty(repo, prov_str)
         else:
             raise CliError(
-                "missing target ref (tag or commit SHA) in non-interactive mode",
+                "missing target ref (version, tag, or commit SHA) in non-interactive mode",
                 "usage",
                 "pass <ref> explicitly (e.g. `gitsmith rollback apply v1.2.3 --yes`) or run `gitsmith rollback refs`",
                 2,
             )
 
-    plan = plan_rollback_full(
+    plan = plan_rollback_pipeline(
         target_ref,
         repo=repo,
         branch=branch,
+        var_name=var,
         remote=remote,
         provider=prov_str,
-        force=force,
-        checkout=checkout,
-        fetch=not no_fetch,
-        dry_run=dry_run,
-        ci_mode=ci.value,  # type: ignore[arg-type]
         workflows=workflow,
+        raw=raw,
     )
-    target, resolved, state, actions, ci_plan = plan.target, plan.resolved, plan.state, plan.actions, plan.ci_plan
 
     if not dry_run and not yes:
         if not _is_interactive():
             raise CliError(
-                "confirmation required to push rollback branch in non-interactive mode",
+                "confirmation required to trigger rollback pipeline in non-interactive mode",
                 "usage",
                 "re-run with --yes to execute, or --dry-run to preview the plan",
                 2,
             )
-        prev = f"{state.remote_sha[:12]} ({state.commit_subject})" if state.remote_sha else "(new branch)"
-        ci_line = ""
-        if ci_plan.should_trigger:
-            ci_line = f"  CI:       trigger ({ci_plan.reason})"
-            if ci_plan.error:
-                ci_line += f" — warning: {ci_plan.error}"
-            ci_line += "\n"
+        target_desc = (
+            f"{plan.resolved.ref} (raw image tag)"
+            if plan.resolved.raw_passthrough
+            else f"{plan.resolved.ref} -> {plan.resolved.short_sha}  {plan.resolved.subject}"
+        )
         summary = (
-            f"\nRollback plan:\n"
-            f"  Repo:     {target.display} [{target.provider}]\n"
-            f"  Branch:   {branch} (force={'yes' if force else 'no'})\n"
-            f"  Current:  {prev}\n"
-            f"  Target:   {resolved.ref} -> {resolved.short_sha}  {resolved.subject}\n"
-            f"  Date:     {resolved.date or 'unknown'}\n"
-            f"{ci_line}"
-            f"  Actions:  {' && '.join(actions)}\n"
-            f"Proceed with pushing '{branch}'?"
+            f"\nRollback pipeline plan:\n"
+            f"  Repo:     {plan.remote_target.display} [{plan.remote_target.provider}]\n"
+            f"  Branch:   {plan.release_branch}\n"
+            f"  Variable: {plan.var_name}={plan.resolved.ref}\n"
+            f"  Target:   {target_desc}\n"
+            f"  Actions:  {' && '.join(plan.actions)}\n"
+            f"Proceed with triggering rollback pipeline on '{plan.release_branch}'?"
         )
         if not _confirm_tty(summary):
-            raise CliError("aborted — rollback not pushed", "aborted", "", 1)
+            raise CliError("aborted — rollback pipeline not triggered", "aborted", "", 1)
 
-    result = execute_rollback(
-        target,
-        resolved,
-        state,
-        actions,
-        branch=branch,
-        remote=remote,
-        force=force,
-        checkout=checkout,
-        dry_run=dry_run,
-        ci_mode=ci.value,  # type: ignore[arg-type]
-        workflows=workflow,
-        ci_plan=ci_plan,
-    )
+    result = execute_rollback_pipeline(plan, dry_run=dry_run)
 
     lines = [
         f"{'[DRY RUN] ' if dry_run else ''}Rollback {result['status']}: "
-        f"{branch} -> {resolved.short_sha} ({resolved.ref})",
-        f"Repo:   {target.display} [{target.provider}]",
+        f"{plan.release_branch} ({plan.var_name}={plan.resolved.ref})",
+        f"Repo:   {plan.remote_target.display} [{plan.remote_target.provider}]",
     ]
-    if resolved.subject:
-        lines.append(f"Commit: {resolved.subject}")
-    if state.remote_sha:
-        lines.append(f"Prev:   {state.remote_sha[:12]}")
-    if result.get("branch_url"):
-        lines.append(f"URL:    {result['branch_url']}")
-    if result.get("ci_skip_reason"):
-        ci_info = result.get("ci")
-        if dry_run:
-            lines.append(f"CI:     will trigger ({result['ci_skip_reason']})")
-        elif isinstance(ci_info, dict) and ci_info.get("triggered"):
-            if ci_info.get("web_url"):
-                lines.append(f"CI:     triggered ({result['ci_skip_reason']}) -> {ci_info['web_url']}")
-            elif ci_info.get("dispatched"):
-                lines.append(f"CI:     dispatched {', '.join(ci_info['dispatched'])} ({result['ci_skip_reason']})")
-            else:
-                lines.append(f"CI:     triggered ({result['ci_skip_reason']})")
-    if result.get("ci_error") and dry_run:
-        lines.append(f"CI err: {result['ci_error']}")
+    if plan.resolved.subject:
+        lines.append(f"Commit: {plan.resolved.short_sha} {plan.resolved.subject}")
+    if result.get("pipeline_id"):
+        lines.append(f"Pipe:   #{result['pipeline_id']} ({result.get('pipeline_status') or 'created'})")
+    if result.get("dispatched"):
+        dispatched = result["dispatched"]
+        if isinstance(dispatched, list):
+            lines.append(f"WFs:    {', '.join(str(w) for w in dispatched)}")
+    if result.get("web_url"):
+        lines.append(f"URL:    {result['web_url']}")
     if dry_run:
-        for act in actions:
+        for act in plan.actions:
             lines.append(f"Plan:   {act}")
 
     _emit_record(result, fmt, summary_lines=lines)
-    if result.get("status") == "partial":
-        err_msg = str(result.get("ci_error") or "CI trigger failed after pushing branch")
-        hint_msg = str(result.get("ci_hint") or "")
-        fail(err_msg, "partial", hint_msg, 4)
 
 
 @rollback_app.command("status")
@@ -496,9 +455,14 @@ def rollback_status(
         typer.Option("--repo", "-r", help="Local repo path (default: .) or GitHub/GitLab URL / owner/repo."),
     ] = None,
     branch: Annotated[
+        str | None,
+        typer.Option("--branch", "-b", help="Release branch to inspect (default: auto-detect master/main)."),
+    ] = None,
+    var: Annotated[
         str,
-        typer.Option("--branch", "-b", help="Rollback branch name to inspect."),
-    ] = DEFAULT_ROLLBACK_BRANCH,
+        typer.Option("--var", help="CI pipeline variable name to match rollback pipelines."),
+    ] = DEFAULT_ROLLBACK_VAR,
+    limit: Limit = 5,
     remote: Annotated[
         str,
         typer.Option("--remote", help="Upstream remote name for local repos."),
@@ -515,19 +479,18 @@ def rollback_status(
     no_input: NoInput = False,
     no_color: NoColor = False,
 ) -> None:
-    """Inspect current rollback branch state on a local or remote repository."""
-    data = get_rollback_status(
+    """Inspect recent rollback pipelines on the release branch (API and Web UI triggers)."""
+    rows = get_rollback_status(
         repo=repo,
         branch=branch,
+        var_name=var,
+        limit=limit,
         remote=remote,
         provider=provider.value if provider else None,
     )
     fmt = _resolve_output_fmt(output, as_json)
     chosen = [f.strip() for f in fields.split(",") if f.strip()] if fields else None
-    if fmt == "json" and not chosen:
-        print(json.dumps(data, indent=2, default=str))
-        return
-    emit([data], fmt, chosen)
+    emit(rows, fmt, chosen)
 
 
 @rollback_app.command("refs")
@@ -891,16 +854,16 @@ register_help_catalog(
         (
             "Exit codes:",
             "0=success | 1=error (fix via stderr hint) | 2=usage (run --help) | "
-            "3=network (check connectivity/auth) | 4=partial | 130=interrupted.",
+            "3=network (check connectivity/auth) | 130=interrupted.",
         ),
     ),
     group_meta={
         "rollback": GroupMeta(
             summary=(
-                "Point hotfix/rollback at a prior tag or commit and push upstream "
-                "(local path or GitHub/GitLab URL)."
+                "Trigger and inspect branchless release rollback pipelines on master/main via CI variables "
+                "(GitLab pipeline API / GitHub workflow_dispatch)."
             ),
-            workflow="gitsmith rollback status -> gitsmith rollback refs -> gitsmith rollback apply <ref> --dry-run",
+            workflow="gitsmith rollback refs -> gitsmith rollback apply <ref> --dry-run -> gitsmith rollback status",
         ),
         "wt": GroupMeta(
             summary="Create, finish, list, and clean up isolated git worktrees (migrated from git-wt).",
@@ -934,48 +897,43 @@ register_help_catalog(
         ),
         # rollback leaves
         "rollback apply": HelpMeta(
-            summary="Create/update rollback branch (default hotfix/rollback) at a tag/commit and push upstream.",
-            safety=("mutates-remote", "destructive"),
+            summary="Trigger a branchless rollback pipeline on the release branch with ROLLBACK_VERSION.",
+            safety=("mutates-remote",),
             required="[ref] (required in non-TTY; interactive picker on TTY)",
             key_flags=(
-                "--repo/-r, --branch/-b, --remote, --provider, --force/-f, --checkout, "
-                "--ci, --workflow/-w, --dry-run, --yes/-y, --output/-o"
+                "--repo/-r, --branch/-b, --var, --remote, --provider, "
+                "--workflow/-w, --raw, --dry-run, --yes/-y, --output/-o"
             ),
             constraints=(
-                "Refuses overwriting existing remote branch without --force; GitLab protected branches "
-                "are never unprotected; non-TTY requires --yes or --dry-run; exits 4 if push succeeds "
-                "but explicit CI trigger fails."
+                "Auto-detects release branch (master vs main; never assumes default branch 'develop'); "
+                "fails if both exist unless --branch is passed; non-TTY requires --yes or --dry-run."
             ),
             output_shape=(
-                "Rollback summary or JSON/CSV/TSV record "
-                "{status, branch_pushed, provider, repo, branch, target_sha, previous_sha, branch_url, "
-                "actions, ci_mode, ci_skip_reason, ci_triggered, ci, ci_error, ci_hint}"
+                "Summary or JSON record {status, dry_run, provider, repo, release_branch, target_ref, "
+                "target_sha, var_name, raw, pipeline_id, pipeline_status, web_url, payload, actions}"
             ),
             env_vars="GITSMITH_OUTPUT",
             examples=(
                 "gitsmith rollback apply v1.4.2 --dry-run",
-                "gitsmith rollback apply v1.4.2 --repo https://github.com/org/app --force --yes --json",
+                "gitsmith rollback apply v1.4.2 --repo https://gitlab.com/group/app --yes --json",
             ),
         ),
         "rollback status": HelpMeta(
-            summary="Inspect existing rollback branch state on a local repo or GitHub/GitLab URL.",
+            summary="Inspect recent rollback pipelines on the release branch (API and Web UI triggers).",
             safety=("read-only",),
-            key_flags="--repo/-r, --branch/-b, --remote, --provider, --fields, --output/-o, --json",
-            output_shape=(
-                "Single record {repo, provider, branch, exists_remote, remote_sha, "
-                "protected, commit_subject, branch_url}"
-            ),
+            key_flags="--repo/-r, --branch/-b, --var, --limit, --remote, --provider, --fields, --output/-o, --json",
+            output_shape="Rows {pipeline_id, status, source, branch, rollback_version, created_at, web_url}",
             env_vars="GITSMITH_OUTPUT",
             examples=(
                 "gitsmith rollback status --json",
-                "gitsmith rollback status --repo https://gitlab.com/group/app",
+                "gitsmith rollback status --repo https://gitlab.com/group/app --limit 10",
             ),
         ),
         "rollback refs": HelpMeta(
             summary="List recent tags or commits available as rollback targets.",
             safety=("read-only",),
             key_flags="--repo/-r, --kind tags|commits, --limit, --provider, --fields, --output/-o, --json",
-            output_shape="Rows {kind, ref, sha, date, skip_ci, subject} (commits also include author)",
+            output_shape="Rows {kind, ref, sha, date, subject} (commits also include author)",
             env_vars="GITSMITH_OUTPUT",
             examples=(
                 "gitsmith rollback refs --kind tags --limit 10",

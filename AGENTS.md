@@ -15,7 +15,7 @@ All tests pass offline — local git e2e uses `tmp_path` bare remotes and `gh`/`
 ## Architecture
 
 1. `cli.py` — Typer root app (`RichHelpGroup`) with `rollback` (`apply|status|refs`), `wt` (`start|finish|cleanup|list`), `completions` (`show|install`), `doctor`, and `schema`; `main()` wraps exceptions into the stderr error envelope.
-2. `rollback.py` — Target URL/path parser, self-hosted `gh`/`glab` provider detector, local ref resolution & push, and zero-clone GitHub (`gh api`) / GitLab (`glab api`) rollback execution.
+2. `rollback.py` — Target URL/path parser, self-hosted `gh`/`glab` provider detector, release-branch (`master`/`main`) auto-detection, and zero-clone GitLab (`glab api`) / GitHub (`gh api`) branchless rollback pipeline triggering & status inspection.
 3. `worktree.py` — Worktree lifecycle (`start_task`, `finish_task`, `cleanup_task`) and branch naming, migrated from `git-wt`.
 4. `git_utils.py` & `link_utils.py` — Subprocess wrappers (`_run_git`, `_run_cmd`), `GitRepo`, host CLI detection, and Jira/GitHub/GitLab/Todoist issue link parsing.
 5. `output.py` — `CliError`, `emit()` (table/json/csv/tsv), and `fail()` (stderr JSON envelope for non-TTY/`--json`, plain line + hint for humans).
@@ -27,7 +27,7 @@ All tests pass offline — local git e2e uses `tmp_path` bare remotes and `gh`/`
 
 - Built with `building-cli-tools` (`python-project` tier).
 - stdout data only; logs, prompts, and errors go to stderr.
-- Exit codes: `0` success, `1` error, `2` usage, `3` network, `4` partial, `130` interrupted.
+- Exit codes: `0` success, `1` error, `2` usage, `3` network, `130` interrupted.
 - Never read or pass secrets via CLI flags; host detection reads only host keys from `gh`/`glab` configs.
 
 ## CLI Help Contract
